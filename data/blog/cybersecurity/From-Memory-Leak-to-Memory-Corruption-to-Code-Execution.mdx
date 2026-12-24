@@ -1,0 +1,261 @@
+---
+title: 'From Memory Leak to Memory Corruption to Code Execution'
+date: '2026-12-25'
+tags: ['binary exploitation', 'heap', 'memory', 'cve', 'rust', 'computer science']
+draft: false
+summary: 'A long, from-the-ground-up walk through how a computer actually runs code — CPU, memory, disk, processes, privilege rings — and how a single idea (trusting data you can write) lets a memory bug slide anywhere on the impact spectrum: privilege escalation to root, remote code execution, or a plain crash. Grounded in real CVEs (Baron Samedit, BlueKeep, Looney Tunables), then a hard look at how Rust kills most of this class at compile time — and why it is still not a silver bullet. Theory and practice, side by side.'
+---
+
+# From Memory Leak to Memory Corruption to Code Execution
+
+Let me start with the thesis of this entire article, the thing I want you to keep in the back of your head the whole way down:
+
+> At the end of the day, this is all just **data being shuffled between registers**. The CPU is a very fast idiot — it fetches whatever instruction the program counter points at, executes it on whatever bytes are in the registers, and moves on. It has no idea whether those bytes are "good" or "evil". It never asks. Exploitation is not magic; it is just **us arranging for the right number to be in the right place** so the CPU, doing exactly what it was told, jumps somewhere we want.
+
+There's one correction worth making up front, because it shapes everything below. On a modern system we almost never corrupt the **instructions** themselves — code pages are mapped read-execute, **not writable** (that's the NX / W^X rule). What we corrupt is the **data the CPU later uses to decide which instructions to run next**: return addresses, function pointers, and — the star of this post — *allocator metadata*. We don't rewrite the recipe; we swap the address the chef was about to walk to.
+
+This is going to be long and comprehensive. We'll build up from "how does a computer even work" to "here is a memory bug becoming a shell", and at every stage I'll point out **which layer and which privilege ring we're standing in**, and **which protection we're stepping over**. Theory, then practice — and the practice is grounded in real CVEs, not a made-up lab.
+
+---
+
+## Part 1 — How a Computer Actually Runs Your Program
+
+Before we break anything, we have to agree on what's happening when a program runs. Four nouns: **CPU, memory, disk, process.**
+
+<img src="/static/images/heap/01-computer-layers.svg" alt="Diagram of the memory hierarchy — registers, cache, RAM, disk — and a program on disk becoming a process in RAM, plus the CPU fetch-decode-execute loop" />
+
+*The memory hierarchy, and the fetch–decode–execute loop that drives everything.*
+
+**The CPU** is the engine. Inside it are **registers** — a tiny handful of ultra-fast slots (on x86-64: `rax`, `rbx`, `rsp`, `rip`, and friends). The CPU runs one loop, forever:
+
+1. **Fetch** the instruction at the address in `rip` (the instruction pointer / program counter).
+2. **Decode** it.
+3. **Execute** it on bytes sitting in registers.
+4. Advance `rip`, repeat.
+
+That's it. That loop is the whole machine. Crucially, `rip` is *just a register holding a number*. If we can control that number, we control which instructions run. Hold that thought — the entire field of control-flow hijacking is "how do I get my number into `rip`".
+
+**Memory (RAM)** is the big, fast-ish scratchpad. The CPU can only compute on data that's in registers or RAM; it cannot do arithmetic directly on a file sitting on disk. RAM is volatile (gone at power-off) but fast. Between the registers and RAM sits **cache** (L1/L2/L3) — smaller and faster the closer to the core. Go down the pyramid and things get bigger, slower, and cheaper.
+
+**Disk (SSD/HDD)** is where your program *lives* when it isn't running — as a file, on Linux an **ELF** (Executable and Linkable Format). A file on disk does nothing. It's inert bytes.
+
+**A process** is what you get when the operating system takes that inert ELF and **loads it into RAM**, sets up registers, and points `rip` at the entry point. Program (noun, on disk) → process (verb, alive in RAM). The loader maps the file's sections into memory, wires up shared libraries, and hands control to the CPU.
+
+### Virtual memory: the comfortable lie
+
+Here's a detail that matters enormously later. Each process does **not** see real, physical RAM. It sees its own private **virtual address space** — a flat range of addresses from `0` to a huge number — and the CPU's **MMU (Memory Management Unit)** translates those virtual addresses to real physical pages behind the scenes, in 4 KB **pages**. Two processes can both "use" address `0x400000` and never collide, because each has its own page tables.
+
+This lie is why exploitation is even *portable*: we reason about a tidy, predictable address space, and the kernel + MMU handle the messy physical reality.
+
+<img src="/static/images/heap/02-address-space.svg" alt="A process virtual address space showing kernel space, stack growing down, mmap libraries, heap growing up, bss, data, and the text segment which is read-execute but not writable" />
+
+*One process's virtual address space. We will spend most of this article in the heap.*
+
+A typical layout, high address to low:
+
+- **Kernel space** — the operating system's own memory, ring 0, completely off-limits to your code.
+- **Stack** — grows *downward*. Holds local variables and, importantly, **saved return addresses**. Smash it and you can overwrite where a function returns to.
+- **mmap region** — shared libraries like `libc` get mapped here.
+- **Heap** — grows *upward*. This is `malloc`/`free` territory. **Most of our targets live here.**
+- **.bss / .data** — global variables.
+- **.text** — your actual machine code. Mapped **read + execute, not writable**. This is *why* we can't simply overwrite instructions — the hardware won't let us write there, and even if we put code in writable memory, NX won't let us execute it.
+
+Already you can see the shape of the game: the interesting, writable data (stack, heap) is separated from the executable code (.text) by hardware permissions. So we don't attack the code. We attack the *data that tells the code where to go*.
+
+---
+
+## Part 2 — Which Ring Are We In? Layers and Their Defenses
+
+"Hacking memory" is meaningless unless you know **where you're standing**. CPUs enforce **privilege rings**. On x86 there are four, but in practice two matter: **Ring 3 (userland)** where your normal programs run, and **Ring 0 (kernel)** where the OS runs. Your browser, a CTF binary, an app's backend process — all Ring 3. Device drivers and the scheduler — Ring 0.
+
+<img src="/static/images/heap/03-rings-protections.svg" alt="Privilege rings diagram with Ring 3 user, Ring 0 kernel, and hardware at the center, plus a panel listing the mitigations at each layer: ASLR/NX/canary/PIE for userland, KASLR/SMEP/SMAP/KPTI for kernel, NX bit and CET at hardware" />
+
+*Same bug class, different walls. Know which ring you're standing in.*
+
+Each ring has its own address randomization and its own mitigations, and that decides which defenses you face:
+
+**Userland (Ring 3):**
+
+- **ASLR (Address Space Layout Randomization)** — the loader randomizes the base of the stack, the heap, and the shared libraries on every run. The code is the same; the *addresses* move. This is the single most important defense for us, because our whole attack is about writing a *correct address* somewhere — and if we don't know any addresses, we can't.
+- **NX / DEP** — data pages (stack, heap) are non-executable. No injecting shellcode into a buffer and jumping to it.
+- **Stack canary** — a random value placed before a saved return address; checked on return to detect stack smashing.
+- **PIE + RELRO** — the executable itself is position-independent (so even *it* moves), and the GOT (more on that later) can be made read-only.
+- **Windows is different.** It also has ASLR, but the entropy, what gets randomized, and the reboot-vs-per-launch behavior differ from Linux; it adds its own layers like **CFG** (Control Flow Guard) and **ACG**. "Beat ASLR" is not one universal trick — the Linux recipe and the Windows recipe diverge.
+
+**Kernel (Ring 0) — a different article entirely:**
+
+- **KASLR** — the same idea as ASLR but for the *kernel* base address. Beating it needs kernel leaks, not userland ones.
+- **SMEP / SMAP** — the kernel is forbidden from executing (SMEP) or reading/writing (SMAP) userland pages.
+- **KPTI** — splits kernel and user page tables (the Meltdown mitigation).
+
+**Hardware / CPU:**
+
+- The **NX bit**, the rings themselves, and the MMU are enforced *here*, in silicon.
+- **Intel CET** adds a hardware **shadow stack** and indirect-branch tracking, directly targeting the techniques we're about to learn.
+
+Most of what follows is Ring 3 — but one of our real CVEs (Looney Tunables) corrupts the dynamic loader of a *setuid* program to cross from an ordinary user into root, and another (BlueKeep) corrupts a *kernel* driver from across the network. Same bug class; the ring just changes the blast radius.
+
+---
+
+## Part 3 — The Heap and the Allocator: One Design Choice to Rule Them All
+
+`malloc` and `free` are not kernel magic. They're a **library** (`ptmalloc` in glibc) running in your own process, in userland, managing one big region the kernel handed over via `brk`/`mmap`. The allocator's job: carve that region into **chunks** on request, and recycle freed ones.
+
+Here is the one design decision that creates this entire vulnerability class:
+
+<img src="/static/images/heap/04-chunk-layout.svg" alt="Heap chunk layout showing prev_size and size+flags metadata immediately before the user data, and the same chunk after free() with a forward pointer fd stored inside the freed chunk's data area" />
+
+*The allocator's bookkeeping sits inline, right next to — and right before — the bytes it hands you.*
+
+A glibc chunk (64-bit) looks like this:
+
+```
+[ prev_size   (8 bytes) ]
+[ size | AMP flags (8) ]   <- the 3 low bits of size are flags (PREV_INUSE, etc.)
+[ user data ...        ]   <- malloc() returns a pointer to HERE
+```
+
+Two facts fall out, and they are the whole game:
+
+1. The metadata (`size`, flags) sits **immediately before** your data *and immediately before the next chunk*. If you write past the end of your buffer, you land on the **next chunk's header** — a **heap overflow** corrupts allocator metadata (`CWE-122`).
+2. When a chunk is **freed**, it isn't returned to the OS; it goes on a **free list**, and the "pointer to the next free chunk" (`fd`) is stored **inside the freed chunk's own data area** (it's unused, so why not). If you can still write to a chunk *after* freeing it (a **use-after-free**, `CWE-416`), you control `fd` — and `fd` is what the allocator follows to decide what the next `malloc` returns.
+
+The allocator trusts this metadata completely. That trust is the vulnerability. In pseudo-terms, "free-list poisoning" is this idea:
+
+```text
+free(a)                 # 'a' goes on the free list; its fd is now live metadata
+write_through_uaf(a, X) # we overwrite fd with an address X we choose
+malloc(...); malloc(...) # the allocator follows our forged fd and hands us X
+# → malloc just became a write-what-where primitive
+```
+
+We didn't run any code. We told a *lie* about where the next free chunk is, and the allocator — doing its honest job — handed us a pointer to an address of our choosing. In glibc ≥ 2.26 this exact move against the per-thread **tcache** free list is called **tcache poisoning**. Now let's watch real, shipped software do exactly this.
+
+---
+
+## Part 4 — The Memory Leak: The Opening Move
+
+Remember our main enemy is **ASLR**. Every address we care about — where `libc` is, where our heap is — is randomized per run. A memory bug that gives us a write is useless if we don't know a single valid address to write.
+
+That's why so many exploits *start* with an **information leak**, and why memory leaks are a bug class worth taking seriously. A leak isn't just an annoyance — in exploitation it's the **key that unlocks ASLR**. Leak one `libc` pointer (from an uninitialized read, a format-string bug, or a dangling pointer printed back to you) and, because the offsets *inside* libc are fixed, you now know where *every* libc function and gadget lives. One leaked address can deanonymize the entire library.
+
+So the mental model is: **leak to learn, then corrupt to act.** A memory leak is step one of the chain, not a footnote.
+
+---
+
+## Part 5 — The Same Bug, Three Different Disasters (Real CVEs)
+
+Here's the part people get wrong: "memory corruption" is not one impact. The *same class* of bug — writing where you shouldn't — lands anywhere on a spectrum depending on **what you can control and what you corrupt**. From a computer-science view, impact is a function of three things: *where the bug lives* (privileged process? kernel? network-facing?), *how much of the overwrite you control* (contents, length, target), and *what trusted data sits within reach* (a return address, a function pointer, a security flag). Hold the root cause constant and vary those, and you walk from "root shell" down to "it just crashes".
+
+Let's walk the spectrum top to bottom, with real CVEs.
+
+### 5a. Privilege escalation to root — CVE-2021-3156 "Baron Samedit" (sudo)
+
+The cleanest "heap overflow → root" story in recent memory. `sudo` is **setuid root**: an unprivileged user runs it, but it executes with root's privileges, so corrupting *its* heap means corrupting a root process.
+
+- **Root cause:** a heap-based buffer overflow in sudo's `set_cmnd()`. When sudo processed a command line ending in a single backslash in a mode that skipped escaping (reachable via `sudoedit -s`), it copied out-of-bounds characters into a heap buffer whose computed size didn't account for them.
+- **Why it's lethal:** per Qualys, the attacker controls the **size** of the overflowed buffer *and* the **size and contents** of the overflow — the exact three knobs from the intro. That's not a crash; that's a precise write into adjacent heap objects, which Qualys turned into **full root** on Ubuntu 20.04, Debian 10, and Fedora 33.
+- **The CS lesson:** the bug had existed since **July 2011**. It was "just" an off-by-some overflow — but because it lived in a root-setuid program and handed the attacker full control of the write, it sat at the very top of the impact spectrum. Local, no authentication required. ([Qualys advisory](https://blog.qualys.com/vulnerabilities-threat-research/2021/01/26/cve-2021-3156-heap-based-buffer-overflow-in-sudo-baron-samedit))
+
+A second, more recent root-via-corruption example lives one layer down, in the **dynamic loader** itself — **CVE-2023-4911 "Looney Tunables"**. A buffer overflow in glibc's `ld.so` while parsing the `GLIBC_TUNABLES` environment variable let an attacker overwrite a neighboring allocation so that dangerous tunables survived sanitization, again yielding **root** when a setuid binary was launched. Introduced in glibc 2.34 (2021), it shows the same pattern: corrupt the metadata/data a *privileged* loader trusts, and you inherit its privilege. ([Qualys advisory](https://blog.qualys.com/vulnerabilities-threat-research/2023/10/03/cve-2023-4911-looney-tunables-local-privilege-escalation-in-the-glibcs-ld-so), [NVD](https://nvd.nist.gov/vuln/detail/CVE-2023-4911))
+
+### 5b. Remote code execution — CVE-2019-0708 "BlueKeep" (RDP)
+
+Now cross the network and climb into the kernel. **BlueKeep** is a **use-after-free** in Windows' RDP kernel driver `termdd.sys`, reachable by a **remote, unauthenticated** attacker — the reason it was rated wormable and compared to EternalBlue.
+
+- **Root cause:** RDP has an internal-only virtual channel called **MS_T120**. The driver let a client bind to it anyway; a crafted *Disconnect Provider Indication* message then **freed** the channel object while a dangling pointer to it remained in the `ChannelPointerTable`. Classic UAF — exactly the free-list hazard from Part 3, but on a kernel object.
+- **The spectrum, in one CVE:** MalwareTech's analysis is literally titled *"BlueKeep: A Journey from DoS to RCE."* The first thing the bug gives you is a **crash** — touch the dangling pointer and the kernel falls over (denial of service). Turning that into **RCE** required more work: grooming the kernel's non-paged pool, **reallocating attacker-controlled data into the freed slot**, and steering an indirect call through it. Same bug, two very different impacts, separated only by how much control the attacker invests. ([Zero Day Initiative analysis](https://www.zerodayinitiative.com/blog/2019/5/27/cve-2019-0708-a-comprehensive-analysis-of-a-remote-desktop-services-vulnerability), [MalwareTech: DoS to RCE](https://malwaretech.com/2019/09/bluekeep-a-journey-from-dos-to-rce-cve-2019-0708.html))
+- **The CS lesson:** a UAF is a *latent* write/execute primitive. Whether it's a nuisance crash or a remote kernel shell depends entirely on whether you can win the race to put your bytes in the freed hole.
+
+### 5c. The floor — plain denial of service
+
+Most memory-corruption bugs, in the wild, **never become RCE**. They stay at the bottom of the spectrum: a segfault, an abort, a crash loop. That's not failure of the bug — it's the mitigations and the context doing their job. ASLR means your overwrite lands on an unknown address, so the process dies instead of jumping somewhere useful. A stack canary trips and the program calls `abort()`. The overwrite you get is a fixed value or fixed length you can't steer, so you can corrupt *something* but never the *right* something.
+
+BlueKeep's own first stage is the perfect illustration: before anyone weaponized it, the public PoCs were **blue-screen-of-death** generators. The exact same free, the exact same dangling pointer — but without the pool-grooming artistry, the only reachable impact was "knock the box over." Availability loss is still a real, often serious, impact; it's just the floor of what a memory bug can do, and most land there.
+
+> **The through-line:** root, RCE, and DoS are not three different bugs. They're the same `write-where-you-shouldn't` seen through three different amounts of *attacker control* and *privilege context*. Understand the root cause once, and the impact tiers stop being mysterious.
+
+---
+
+## Part 6 — From a Write Primitive to Code Execution
+
+Several of those CVEs needed to turn "I can write somewhere" into "I control `rip`." Here's the general machinery, and here's where NX forces our hand.
+
+<img src="/static/images/heap/05-leak-to-rip.svg" alt="Four-stage chain: leak defeats ASLR, heap corruption yields an arbitrary write, that write hijacks a trusted pointer like the GOT or a return address, and finally RIP lands on existing code via ROP or ret2libc" />
+
+*The chain. We never inject magic — we hand the CPU an address it already trusted.*
+
+With an arbitrary write, we aim it at a pointer the CPU is **about to trust**:
+
+- **A saved return address on the stack** — when the function returns, `rip` becomes our value.
+- **A GOT entry** (Global Offset Table) — the table of resolved library-function addresses. Overwrite `free`'s GOT entry with `system`, and the next `free(ptr)` call executes `system(ptr)`. (Full RELRO maps the GOT read-only specifically to kill this.)
+- **A function pointer / hook** — historically `__free_hook` / `__malloc_hook` in glibc were beloved precisely because they're function pointers the allocator calls; overwrite one, trigger the call, done. (glibc removed these hooks in 2.34 for exactly this reason.)
+
+But NX means we can't just point `rip` at a buffer full of our shellcode — writable memory isn't executable. So instead of *injecting* code, we **reuse code that's already there and already executable**:
+
+- **ret2libc** — set up the stack so that returning lands in `system("/bin/sh")` inside libc. We know where libc is *because of the leak in Part 4*.
+- **ROP (Return-Oriented Programming)** — chain tiny snippets ending in `ret` ("gadgets") that already exist in the binary/libc. Each gadget does one small thing (pop a register, write memory) and returns into the next. We're not writing new instructions; we're **choosing the order the CPU visits existing ones**.
+
+The full chain, start to finish: **leak** (defeat ASLR) → **corrupt** (get an arbitrary write) → **hijack** a trusted pointer → **execute** existing code (ret2libc / ROP) → shell. Four steps, and every single one is just *moving the right number into the right place*.
+
+---
+
+## Part 7 — Back to Reality: tcache and the Walls glibc Built
+
+Real glibc has accumulated a lot of armor, and a current article has to be honest about it. The modern fast path is the **tcache** (per-thread cache), and its history *is* the history of these mitigations:
+
+- **tcache introduced — glibc 2.26 (2017).** A per-thread, singly linked free list for speed. Initially with **almost no checks**, so the Part-3 move (overwrite `fd`, redirect the next allocation) worked directly: **tcache poisoning**.
+- **tcache double-free key — glibc 2.29.** Each freed tcache chunk got a `key` field; freeing it a second time is detected, killing the naive **double free**.
+- **Safe-Linking — glibc 2.32 (2020).** The `fd` pointer is no longer stored raw — it's **XORed with `(chunk_address >> 12)`**. To forge a valid `fd` you now need to know the chunk's own address, i.e. **you need a heap leak first**. It doesn't make poisoning impossible; it makes the Part-4 leak a hard prerequisite. ([Checkpoint Research](https://research.checkpoint.com/2020/safe-linking-eliminating-a-20-year-old-malloc-exploit-primitive/))
+
+The pattern to internalize: **understand the attack on an unprotected allocator, then see exactly which byte each mitigation touches, then learn the bypass.** Every mitigation here is a direct answer to one of the primitives above. The defenders and the attackers have been having this exact conversation for twenty years — which raises the obvious question: can we just end the conversation by making the whole bug class *impossible*?
+
+---
+
+## Part 8 — Can We Just Delete the Whole Class? Rust, and Its Limits
+
+Here's the uncomfortable statistic that drives the modern push for memory-safe languages: both **Microsoft** and the **Chromium** team independently found that around **70%** of their serious security vulnerabilities are **memory-safety** issues — and Chromium adds that *half of those are use-after-frees*, the exact bug behind BlueKeep. ([MSRC](https://msrc.microsoft.com/blog/2019/07/we-need-a-safer-systems-programming-language), [Chromium](https://www.chromium.org/Home/chromium-security/memory-safety)). Everything in Parts 3–7 is, statistically, *most of the problem*.
+
+**Rust's pitch is to delete that 70% at compile time.** From a CS perspective, it does this by making the compiler *prove* the properties that C merely hopes for:
+
+- **Ownership + move semantics** — every value has exactly one owner; when the owner goes out of scope, the value is freed exactly once. Double-free (Part 5b's cousin) becomes a thing the type system won't let you express.
+- **Borrowing + lifetimes** — the **borrow checker** enforces, at compile time, that you have *either* one mutable reference *or* any number of immutable ones, never both, and that no reference outlives the data it points to. **Use-after-free and dangling pointers become compile errors.** The dangling `ChannelPointerTable` entry that *was* BlueKeep is, in safe Rust, un-writable code.
+- **Bounds-checked slices** — indexing past the end of a slice doesn't silently walk into the next object's metadata (Baron Samedit's whole mechanism). It triggers a **panic** — a controlled, defined crash — instead of undefined behavior.
+- **No uninitialized reads, no implicit nulls** — `Option<T>` forces you to handle "nothing," so you don't dereference garbage.
+
+Notice *what* Rust changed: it didn't add a runtime guard like a canary. It moved the entire class from **"undefined behavior / silent corruption"** (where exploitation lives) to **"compile error, or at worst a defined panic."** A panic is a denial of service — the *floor* of Part 5c — not a root shell. That's the real win: Rust doesn't make bugs vanish, it **collapses their impact down the spectrum**, from RCE toward DoS.
+
+### But it is not a silver bullet — and here's the neat part
+
+Memory safety is not total correctness, and the guarantee has holes. Four honest caveats, each with a real advisory:
+
+1. **`unsafe` is an escape hatch, and bugs hide in it.** Rust lets you opt out of the checks with `unsafe`, which you need for FFI, raw pointers, and low-level data structures. A bug there is a *real* memory bug. Example: **RUSTSEC-2023-0044** in `rust-openssl`, where a Rust string was handed to C **without a null terminator**, causing an out-of-bounds read — a classic C-style bug reintroduced across the FFI boundary. The value of `unsafe` isn't that it's safe; it's that it **shrinks the audit surface** to the blocks explicitly marked `unsafe`. ([RustSec](https://rustsec.org/advisories/RUSTSEC-2023-0044.html))
+2. **Unsafe code trusting safe code can be subverted.** The standard library has had real CVEs here — e.g. **CVE-2019-12083**, where `unsafe` code trusted a safe, *overridable* trait method (`type_id()`); a malicious reimplementation caused buffer over-reads/overflows. The unsafe block was "correct" only under an assumption safe code could break. ([rust-cve collection](https://github.com/Qwaz/rust-cve), [NVD](https://nvd.nist.gov/vuln/detail/CVE-2019-12083))
+3. **The borrow checker is only as sound as the compiler.** Safety is a *proof*, and the prover can be buggy. **RUSTSEC-2025-0028** documents `cve-rs`, a crate that achieves memory corruption in **100% safe Rust** by exploiting a known **soundness hole in `rustc`** (issue #25860, open since 2015). No `unsafe` anywhere. It's a demonstration, not a weapon, but it proves the guarantee is a compiler property, not a law of physics. ([RustSec](https://rustsec.org/advisories/RUSTSEC-2025-0028.html))
+4. **Memory safety doesn't stop *logic* RCE.** Rust guarantees you won't corrupt memory; it says nothing about SQL injection, command injection (`std::process::Command` with attacker input), SSRF, path traversal, or insecure deserialization. A Rust web service can still hand you a shell through pure application logic — no corrupted pointer required. The Rust Secure Code Working Group's advisory database already tracks **hundreds** of advisories, and a notable share are *not* memory bugs at all. ([RustSec DB](https://rustsec.org/), [academic survey of all Rust CVEs](https://arxiv.org/abs/2003.03296))
+
+So: **why does Rust prevent memory corruption?** Because it forces the compiler to prove ownership and lifetimes, turning use-after-free, double-free, and out-of-bounds into compile errors or defined panics. **Why can RCE still happen?** Because (a) `unsafe` and FFI reintroduce C's hazards in small, concentrated doses; (b) the compiler's soundness isn't perfect; and (c) a huge amount of RCE has nothing to do with memory at all. Rust shrinks the attack surface dramatically and shifts most memory bugs from "code execution" to "crash" — which, given that 70% statistic, is an enormous win — but "memory-safe" is not "bug-free."
+
+---
+
+## Part 9 — So What Did We Actually Do?
+
+Step back and look at the whole thing with fresh eyes, because this is the point I promised at the top.
+
+We never defeated the CPU. We never injected a magic instruction. In every CVE above, the processor did *exactly* what it was built to do: follow a free-list pointer, return from a function to a saved address, call the function a pointer points at, copy the bytes it was told to copy. Every one of those is a completely normal, correct operation.
+
+All we did was make sure that, at the moment the CPU (or the allocator, or the loader) read one specific value — a free-list `fd`, a GOT entry, a saved `rip`, a security flag — the bytes sitting there were **ours**. The machine can't tell "the address I was supposed to use" from "the address you wrote into that slot," because at the register level **there is no difference**. There's no type, no intent, no good or evil. There's a 64-bit number, and the CPU uses it.
+
+That's the real lesson of this whole topic: it is **data, all the way down**. Code is data the CPU agreed to execute. Addresses are data the CPU agreed to jump to. Metadata is data the allocator agreed to trust. Find the spot where something trusts data you can write — a heap chunk header, a `GLIBC_TUNABLES` string, a freed RDP channel — and the whole tower leans your way. And the entire reason a language like Rust matters is that it attacks the problem at its root: it refuses to let you write the data in the first place.
+
+If you want, the natural follow-up is to take one of these CVEs — Baron Samedit is a great candidate — and walk the *full* public exploit end to end: the leak, the overflow, the metadata forge, the `rip` control, the shell. Say the word and we'll do a deep-dive on just that one.
+
+## References and Further Reading
+
+- **Baron Samedit — [Qualys: CVE-2021-3156 heap overflow in sudo](https://blog.qualys.com/vulnerabilities-threat-research/2021/01/26/cve-2021-3156-heap-based-buffer-overflow-in-sudo-baron-samedit)** — the canonical technical writeup of the root-via-heap-overflow case.
+- **Looney Tunables — [Qualys: CVE-2023-4911 in glibc's ld.so](https://blog.qualys.com/vulnerabilities-threat-research/2023/10/03/cve-2023-4911-looney-tunables-local-privilege-escalation-in-the-glibcs-ld-so)** · [NVD entry](https://nvd.nist.gov/vuln/detail/CVE-2023-4911).
+- **BlueKeep — [Zero Day Initiative analysis of CVE-2019-0708](https://www.zerodayinitiative.com/blog/2019/5/27/cve-2019-0708-a-comprehensive-analysis-of-a-remote-desktop-services-vulnerability)** and **[MalwareTech: A Journey from DoS to RCE](https://malwaretech.com/2019/09/bluekeep-a-journey-from-dos-to-rce-cve-2019-0708.html)** — the clearest demonstration of the DoS→RCE spectrum.
+- **The 70% statistic — [Microsoft MSRC: We need a safer systems programming language](https://msrc.microsoft.com/blog/2019/07/we-need-a-safer-systems-programming-language)** and **[Chromium: Memory safety](https://www.chromium.org/Home/chromium-security/memory-safety)**.
+- **Rust's limits — [RustSec Advisory Database](https://rustsec.org/)** (incl. [RUSTSEC-2023-0044](https://rustsec.org/advisories/RUSTSEC-2023-0044.html), [RUSTSEC-2025-0028 "cve-rs"](https://rustsec.org/advisories/RUSTSEC-2025-0028.html)), the **[rust-cve collection](https://github.com/Qwaz/rust-cve)**, and the survey **["Memory-Safety Challenge Considered Solved? An In-Depth Study with All Rust CVEs"](https://arxiv.org/abs/2003.03296)**.
+- **Heap internals & technique — [glibc Malloc Internals](https://sourceware.org/glibc/wiki/MallocInternals)**, **[how2heap (shellphish)](https://github.com/shellphish/how2heap)**, **[ir0nstone binary-exploitation notes](https://ir0nstone.gitbook.io/notes/binexp)**, **[pwn.college](https://pwn.college)**.
+- **Foundational mindset — [Aleph One, "Smashing the Stack for Fun and Profit" (Phrack 49)](http://phrack.org/issues/49/14.html)**. Formal names: **[CWE-416 Use After Free](https://cwe.mitre.org/data/definitions/416.html)**, **[CWE-122 Heap-based Buffer Overflow](https://cwe.mitre.org/data/definitions/122.html)**, **[CWE-787 Out-of-bounds Write](https://cwe.mitre.org/data/definitions/787.html)**.

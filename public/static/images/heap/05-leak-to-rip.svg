@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 400" font-family="ui-sans-serif, system-ui, sans-serif">
+  <rect width="820" height="400" rx="14" fill="#0f172a"/>
+  <text x="28" y="38" fill="#e2e8f0" font-size="20" font-weight="700">The full chain: from a leak to code execution</text>
+  <text x="28" y="60" fill="#94a3b8" font-size="13">We never inject magic. We feed the CPU an address it already trusted — and it jumps.</text>
+
+  <!-- stage boxes -->
+  <g>
+    <rect x="30" y="92" width="170" height="92" rx="10" fill="#0c4a6e" stroke="#38bdf8"/>
+    <text x="115" y="118" fill="#bae6fd" font-size="13" font-weight="700" text-anchor="middle">1. LEAK</text>
+    <text x="115" y="140" fill="#e0f2fe" font-size="11" text-anchor="middle">read an address</text>
+    <text x="115" y="156" fill="#e0f2fe" font-size="11" text-anchor="middle">(libc / heap / stack)</text>
+    <text x="115" y="174" fill="#7dd3fc" font-size="11" text-anchor="middle">→ defeats ASLR</text>
+
+    <rect x="226" y="92" width="170" height="92" rx="10" fill="#3f2d12" stroke="#f59e0b"/>
+    <text x="311" y="118" fill="#fde68a" font-size="13" font-weight="700" text-anchor="middle">2. CORRUPT</text>
+    <text x="311" y="140" fill="#fef3c7" font-size="11" text-anchor="middle">heap bug gives an</text>
+    <text x="311" y="156" fill="#fef3c7" font-size="11" text-anchor="middle">arbitrary WRITE</text>
+    <text x="311" y="174" fill="#fcd34d" font-size="11" text-anchor="middle">(fd poisoning)</text>
+
+    <rect x="422" y="92" width="170" height="92" rx="10" fill="#3f1d2e" stroke="#f472b6"/>
+    <text x="507" y="118" fill="#fbcfe8" font-size="13" font-weight="700" text-anchor="middle">3. HIJACK</text>
+    <text x="507" y="140" fill="#fce7f3" font-size="11" text-anchor="middle">overwrite a pointer</text>
+    <text x="507" y="156" fill="#fce7f3" font-size="11" text-anchor="middle">RIP trusts: GOT,</text>
+    <text x="507" y="174" fill="#f9a8d4" font-size="11" text-anchor="middle">return addr, hook</text>
+
+    <rect x="618" y="92" width="172" height="92" rx="10" fill="#052e16" stroke="#34d399"/>
+    <text x="704" y="118" fill="#bbf7d0" font-size="13" font-weight="700" text-anchor="middle">4. EXECUTE</text>
+    <text x="704" y="140" fill="#dcfce7" font-size="11" text-anchor="middle">RIP lands on code</text>
+    <text x="704" y="156" fill="#dcfce7" font-size="11" text-anchor="middle">already present</text>
+    <text x="704" y="174" fill="#86efac" font-size="11" text-anchor="middle">(ROP / ret2libc)</text>
+  </g>
+
+  <g fill="#64748b">
+    <text x="205" y="142" font-size="20">→</text>
+    <text x="401" y="142" font-size="20">→</text>
+    <text x="597" y="142" font-size="20">→</text>
+  </g>
+
+  <!-- why ROP -->
+  <rect x="30" y="214" width="760" height="86" rx="10" fill="#111827" stroke="#334155"/>
+  <text x="48" y="238" fill="#f87171" font-size="13" font-weight="700">Why reuse code instead of injecting it?</text>
+  <text x="48" y="260" fill="#cbd5e1" font-size="12">NX/DEP makes writable memory non-executable, so classic "inject shellcode" is dead. Instead we chain</text>
+  <text x="48" y="280" fill="#cbd5e1" font-size="12">tiny snippets that already end in `ret` (gadgets) — Return-Oriented Programming. The bytes were always</text>
+  <text x="48" y="297" fill="#94a3b8" font-size="12">there; we just rearranged the order the CPU visits them.</text>
+
+  <text x="30" y="340" fill="#fbbf24" font-size="13" font-weight="700">The whole trick, in one line:</text>
+  <text x="30" y="362" fill="#e2e8f0" font-size="13">the CPU can't tell "address I meant" from "address you wrote" — it only knows the bytes in the register.</text>
+  <text x="30" y="384" fill="#64748b" font-size="12">Everything above is just moving the right number into the right place at the right time.</text>
+</svg>

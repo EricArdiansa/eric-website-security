@@ -1,75 +1,53 @@
 'use client'
 
 import { useState } from 'react'
+import { usePathname } from 'next/navigation'
+import { Dialog } from '@headlessui/react'
 import Link from './Link'
 import headerNavLinks from '@/data/headerNavLinks'
 
 const MobileNav = () => {
-  const [navShow, setNavShow] = useState(false)
-
-  const onToggleNav = () => {
-    setNavShow((status) => {
-      if (status) {
-        document.body.style.overflow = 'auto'
-      } else {
-        // Prevent scrolling
-        document.body.style.overflow = 'hidden'
-      }
-      return !status
-    })
-  }
+  const [open, setOpen] = useState(false)
+  const pathname = usePathname()
+  const close = () => setOpen(false)
 
   return (
     <>
-      <button aria-label="Toggle Menu" onClick={onToggleNav} className="sm:hidden">
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 20 20"
-          fill="currentColor"
-          className="h-8 w-8 text-gray-900 dark:text-gray-100"
-        >
-          <path
-            fillRule="evenodd"
-            d="M3 5a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zM3 10a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zM3 15a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1z"
-            clipRule="evenodd"
-          />
+      <button aria-label="Open menu" onClick={() => setOpen(true)} className="p-1 md:hidden">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" className="h-7 w-7">
+          <path strokeWidth={2} strokeLinecap="round" d="M4 7h16M4 12h16M4 17h16" />
         </svg>
       </button>
-      <div
-        className={`fixed left-0 top-0 z-10 h-full w-full transform bg-white opacity-95 duration-300 ease-in-out dark:bg-gray-950 dark:opacity-[0.98] ${
-          navShow ? 'translate-x-0' : 'translate-x-full'
-        }`}
-      >
-        <div className="flex justify-end">
-          <button className="mr-8 mt-11 h-8 w-8" aria-label="Toggle Menu" onClick={onToggleNav}>
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 20 20"
-              fill="currentColor"
-              className="text-gray-900 dark:text-gray-100"
-            >
-              <path
-                fillRule="evenodd"
-                d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z"
-                clipRule="evenodd"
-              />
-            </svg>
-          </button>
-        </div>
-        <nav className="fixed mt-8 h-full">
-          {headerNavLinks.map((link) => (
-            <div key={link.title} className="px-12 py-4">
-              <Link
-                href={link.href}
-                className="text-2xl font-bold tracking-widest text-gray-900 dark:text-gray-100"
-                onClick={onToggleNav}
-              >
-                {link.title}
-              </Link>
-            </div>
-          ))}
-        </nav>
-      </div>
+      <Dialog open={open} onClose={close} className="md:hidden">
+        <Dialog.Panel className="fixed inset-0 z-20 overflow-y-auto bg-white px-4 font-sans text-gray-900 dark:bg-gray-950 dark:text-gray-100 sm:px-6">
+          <div className="flex h-[109px] items-center justify-between">
+            <Dialog.Title className="display text-xl">Menu</Dialog.Title>
+            <button aria-label="Close menu" onClick={close} className="p-1">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" className="h-7 w-7">
+                <path strokeWidth={2} strokeLinecap="round" d="M6 6l12 12M18 6L6 18" />
+              </svg>
+            </button>
+          </div>
+          <nav aria-label="Main" className="mt-4 flex flex-col">
+            {headerNavLinks.map(({ href, title }) => {
+              const active = pathname.startsWith(href)
+              return (
+                <Link
+                  key={href}
+                  href={href}
+                  onClick={close}
+                  aria-current={active ? 'page' : undefined}
+                  className={`display border-t border-gray-200 py-4 text-2xl dark:border-gray-800 ${
+                    active ? 'text-primary-600 dark:text-primary-400' : ''
+                  }`}
+                >
+                  {title}
+                </Link>
+              )
+            })}
+          </nav>
+        </Dialog.Panel>
+      </Dialog>
     </>
   )
 }

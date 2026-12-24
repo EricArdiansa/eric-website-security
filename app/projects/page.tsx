@@ -1,23 +1,21 @@
 import projectsData from '@/data/projectsData'
+import { pentests } from '@/data/experienceData'
 import Card from '@/components/Card'
+import PageHeader from '@/components/PageHeader'
 import { genPageMetadata } from 'app/seo'
 
 export const metadata = genPageMetadata({ title: 'Projects' })
 
 export default function Projects() {
+  const years = [...new Set(pentests.map((p) => p.year))]
+
   return (
     <>
-      <div className="divide-y divide-gray-200 dark:divide-gray-700">
-        <div className="space-y-2 pb-8 pt-6 md:space-y-5">
-          <h1 className="text-3xl font-extrabold leading-9 tracking-tight text-gray-900 dark:text-gray-100 sm:text-4xl sm:leading-10 md:text-6xl md:leading-14">
-            Projects
-          </h1>
-          <p className="text-lg leading-7 text-gray-500 dark:text-gray-400">
-            All project listed below here just for fun or learning purpose.
-          </p>
-        </div>
-        <div className="container py-12">
-          <div className="-m-4 flex flex-wrap">
+      <PageHeader title="Projects" />
+      {projectsData.length > 0 && (
+        <section className="pb-14">
+          <h2 className="display mb-5 text-2xl">Tools and research</h2>
+          <ul className="grid gap-6 md:grid-cols-2">
             {projectsData.map((d) => (
               <Card
                 key={d.title}
@@ -27,9 +25,35 @@ export default function Projects() {
                 href={d.href}
               />
             ))}
+          </ul>
+        </section>
+      )}
+      <section>
+        <h2 className="display text-2xl">Pentest experience</h2>
+        <p className="mb-6 mt-2 text-gray-600 dark:text-gray-400">
+          Freelance engagements, listed without client names.
+        </p>
+        {years.map((year) => (
+          <div
+            key={year}
+            className="grid border-t border-gray-200 py-5 dark:border-gray-800 sm:grid-cols-[8rem_1fr]"
+          >
+            <h3 className="display pb-2 text-xl text-gray-500 dark:text-gray-400">{year}</h3>
+            <ul className="space-y-3">
+              {pentests
+                .filter((p) => p.year === year)
+                .map(({ target, method }) => (
+                  <li key={target} className="flex items-baseline justify-between gap-6">
+                    <span className="font-medium">{target}</span>
+                    <span className="shrink-0 text-sm text-gray-600 dark:text-gray-400">
+                      {method}
+                    </span>
+                  </li>
+                ))}
+            </ul>
           </div>
-        </div>
-      </div>
+        ))}
+      </section>
     </>
   )
 }

@@ -1,24 +1,24 @@
 import { ReactNode } from 'react'
 import { CoreContent } from 'pliny/utils/contentlayer'
 import type { Blog, Authors } from 'contentlayer/generated'
-import Comments from '@/components/Comments'
+import GithubSlugger from 'github-slugger'
 import Link from '@/components/Link'
 import PageTitle from '@/components/PageTitle'
-import SectionContainer from '@/components/SectionContainer'
-import Image from '@/components/Image'
 import Tag from '@/components/Tag'
 import siteMetadata from '@/data/siteMetadata'
 import ScrollTopAndComment from '@/components/ScrollTopAndComment'
 
-const editUrl = (path) => `${siteMetadata.siteRepo}/blob/main/data/${path}`
-const discussUrl = (path) =>
-  `https://mobile.twitter.com/search?q=${encodeURIComponent(`${siteMetadata.siteUrl}/${path}`)}`
-
 const postDateTemplate: Intl.DateTimeFormatOptions = {
-  weekday: 'long',
   year: 'numeric',
   month: 'long',
   day: 'numeric',
+  timeZone: 'UTC',
+}
+
+interface TocItem {
+  value: string
+  url: string
+  depth: number
 }
 
 interface LayoutProps {
@@ -29,140 +29,111 @@ interface LayoutProps {
   children: ReactNode
 }
 
+function TableOfContents({ items }: { items: TocItem[] }) {
+  return (
+    <ul className="space-y-2.5 text-sm leading-snug">
+      {items.map(({ value, url, depth }) => (
+        <li key={url} className={depth > 2 ? 'pl-4' : ''}>
+          <a
+            href={url}
+            className="text-gray-600 hover:text-primary-600 dark:text-gray-400 dark:hover:text-primary-400"
+          >
+            {value}
+          </a>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 export default function PostLayout({ content, authorDetails, next, prev, children }: LayoutProps) {
-  const { filePath, path, slug, date, title, tags } = content
-  const basePath = path.split('/')[0]
+  const { date, title, tags, readingTime } = content
+  // contentlayer types this field as string, but it holds the list of headings.
+  // pliny's extractTocHeadings slugifies with a SHARED github-slugger whose counters
+  // accumulate across posts and dev rebuilds, so its urls drift (e.g. #conclusion-13)
+  // and stop matching the clean ids rehype-slug assigns to the headings — clicking a
+  // TOC link then changes the hash but never scrolls. Re-slug here with a fresh slugger
+  // (same library, per page, same heading order) so the urls line up again.
+  const slugger = new GithubSlugger()
+  const toc = (content.toc as unknown as TocItem[])
+    .map((item) => ({ ...item, url: `#${slugger.slug(item.value)}` }))
+    .filter((item) => item.depth > 1)
 
   return (
-    <SectionContainer>
+    <>
       <ScrollTopAndComment />
       <article>
-        <div className="xl:divide-y xl:divide-gray-200 xl:dark:divide-gray-700">
-          <header className="pt-6 xl:pb-6">
-            <div className="space-y-1 text-center">
-              <dl className="space-y-10">
-                <div>
-                  <dt className="sr-only">Published on</dt>
-                  <dd className="text-base font-medium leading-6 text-gray-500 dark:text-gray-400">
-                    <time dateTime={date}>
-                      {new Date(date).toLocaleDateString(siteMetadata.locale, postDateTemplate)}
-                    </time>
-                  </dd>
-                </div>
-              </dl>
-              <div>
-                <PageTitle>{title}</PageTitle>
-              </div>
-            </div>
-          </header>
-          <div className="grid-rows-[auto_1fr] divide-y divide-gray-200 pb-8 dark:divide-gray-700 xl:grid xl:grid-cols-4 xl:gap-x-6 xl:divide-y-0">
-            <dl className="pb-10 pt-6 xl:border-b xl:border-gray-200 xl:pt-11 xl:dark:border-gray-700">
-              <dt className="sr-only">Authors</dt>
-              <dd>
-                <ul className="flex flex-wrap justify-center gap-4 sm:space-x-12 xl:block xl:space-x-0 xl:space-y-8">
-                  {authorDetails.map((author) => (
-                    <li className="flex items-center space-x-2" key={author.name}>
-                      {author.avatar && (
-                        <Image
-                          src={author.avatar}
-                          width={38}
-                          height={38}
-                          alt="avatar"
-                          className="h-10 w-10 rounded-full"
-                        />
-                      )}
-                      <dl className="whitespace-nowrap text-sm font-medium leading-5">
-                        <dt className="sr-only">Name</dt>
-                        <dd className="text-gray-900 dark:text-gray-100">{author.name}</dd>
-                        <dt className="sr-only">Twitter</dt>
-                        <dd>
-                          {author.twitter && (
-                            <Link
-                              href={author.twitter}
-                              className="text-primary-500 hover:text-primary-600 dark:hover:text-primary-400"
-                            >
-                              {author.twitter
-                                .replace('https://twitter.com/', '@')
-                                .replace('https://x.com/', '@')}
-                            </Link>
-                          )}
-                        </dd>
-                      </dl>
-                    </li>
-                  ))}
-                </ul>
-              </dd>
-            </dl>
-            <div className="divide-y divide-gray-200 dark:divide-gray-700 xl:col-span-3 xl:row-span-2 xl:pb-0">
-              <div className="prose max-w-none pb-8 pt-10 dark:prose-invert">{children}</div>
-              {/* <div className="pb-6 pt-6 text-sm text-gray-700 dark:text-gray-300">
-                <Link href={discussUrl(path)} rel="nofollow">
-                  Discuss on Twitter
-                </Link>
-                {` • `}
-                <Link href={editUrl(filePath)}>View on GitHub</Link>
-              </div> */}
-              {/* {siteMetadata.comments && (
-                <div
-                  className="pb-6 pt-6 text-center text-gray-700 dark:text-gray-300"
-                  id="comment"
-                >
-                  <Comments slug={slug} />
-                </div>
-              )} */}
-            </div>
-            <footer>
-              <div className="divide-gray-200 text-sm font-medium leading-5 dark:divide-gray-700 xl:col-start-1 xl:row-start-2 xl:divide-y">
-                {tags && (
-                  <div className="py-4 xl:py-8">
-                    <h2 className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">
-                      Tags
-                    </h2>
-                    <div className="flex flex-wrap">
-                      {tags.map((tag) => (
-                        <Tag key={tag} text={tag} />
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {(next || prev) && (
-                  <div className="flex justify-between py-4 xl:block xl:space-y-8 xl:py-8">
-                    {prev && prev.path && (
-                      <div>
-                        <h2 className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">
-                          Previous Article
-                        </h2>
-                        <div className="text-primary-500 hover:text-primary-600 dark:hover:text-primary-400">
-                          <Link href={`/${prev.path}`}>{prev.title}</Link>
-                        </div>
-                      </div>
-                    )}
-                    {next && next.path && (
-                      <div>
-                        <h2 className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">
-                          Next Article
-                        </h2>
-                        <div className="text-primary-500 hover:text-primary-600 dark:hover:text-primary-400">
-                          <Link href={`/${next.path}`}>{next.title}</Link>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-              <div className="pt-4 xl:pt-8">
-                <Link
-                  href={`/${basePath}`}
-                  className="text-primary-500 hover:text-primary-600 dark:hover:text-primary-400"
-                  aria-label="Back to the blog"
-                >
-                  &larr; Back to the blog
-                </Link>
-              </div>
-            </footer>
+        <header className="max-w-4xl pb-8 pt-6">
+          <PageTitle>{title}</PageTitle>
+          <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-3 text-gray-600 dark:text-gray-400">
+            {authorDetails.map((author) => (
+              <Link
+                key={author.name}
+                href="/about"
+                className="font-medium text-gray-900 hover:text-primary-600 dark:text-gray-100 dark:hover:text-primary-400"
+              >
+                {author.name}
+              </Link>
+            ))}
+            <span>
+              <time dateTime={date}>
+                {new Date(date).toLocaleDateString(siteMetadata.locale, postDateTemplate)}
+              </time>
+              , {readingTime.text}
+            </span>
           </div>
+        </header>
+        <div className="grid gap-x-16 border-t border-gray-200 dark:border-gray-800 lg:grid-cols-[minmax(0,1fr)_14rem]">
+          <div className="min-w-0">
+            {toc.length > 1 && (
+              <details className="border-b border-gray-200 py-4 dark:border-gray-800 lg:hidden">
+                <summary className="cursor-pointer font-medium">On this page</summary>
+                <div className="pt-4">
+                  <TableOfContents items={toc} />
+                </div>
+              </details>
+            )}
+            <div className="prose max-w-none py-8 dark:prose-invert">{children}</div>
+            {tags && (
+              <div className="flex flex-wrap">
+                {tags.map((tag) => (
+                  <Tag key={tag} text={tag} />
+                ))}
+              </div>
+            )}
+          </div>
+          {toc.length > 1 && (
+            <nav
+              aria-label="On this page"
+              className="sticky top-0 hidden max-h-screen self-start overflow-y-auto py-10 lg:block"
+            >
+              <p className="mb-4 font-medium">On this page</p>
+              <TableOfContents items={toc} />
+            </nav>
+          )}
         </div>
+        {(next || prev) && (
+          <footer className="mt-14 grid gap-x-12 gap-y-8 border-t border-gray-200 pt-8 dark:border-gray-800 sm:grid-cols-2">
+            {[
+              { label: 'Older post', post: prev },
+              { label: 'Newer post', post: next },
+            ].map(
+              ({ label, post }) =>
+                post?.path && (
+                  <div key={label}>
+                    <p className="text-sm text-gray-600 dark:text-gray-400">{label}</p>
+                    <Link
+                      href={`/${post.path}`}
+                      className="display mt-2 block text-lg hover:text-primary-600 dark:hover:text-primary-400"
+                    >
+                      {post.title}
+                    </Link>
+                  </div>
+                )
+            )}
+          </footer>
+        )}
       </article>
-    </SectionContainer>
+    </>
   )
 }

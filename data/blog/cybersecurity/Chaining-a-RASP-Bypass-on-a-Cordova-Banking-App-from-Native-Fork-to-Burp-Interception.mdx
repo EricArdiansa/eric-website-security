@@ -1,0 +1,328 @@
+---
+title: 'Chaining a RASP Bypass on a Cordova Banking App: From Native Fork to Burp Interception'
+date: '2026-05-24'
+tags: ['android', 'rasp', 'frida', 'cordova', 'mobile']
+draft: false
+summary: 'A step-by-step, educational breakdown of how Runtime Application Self-Protection (RASP) on a Cordova-based banking app is neutralized layer by layer: a native fork bypass, a timed Java injection, SSL unpinning, full OkHttp and HttpURLConnection logging, and finally hooking the Cordova WebView bridge. Every decision is explained with its technical reasoning, and the honest limits of the approach are laid out at the end.'
+---
+
+# Chaining a RASP Bypass on a Cordova Banking App: From Native Fork to Burp Interception
+
+> **Disclaimer:** This is a write-up of my own experience handling RASP on **one specific** Cordova-based banking app during authorized testing — I am sharing it as a personal account, not as a universal recipe. There is **no guarantee it works on any other Cordova app**: RASP implementations and app setups differ, and even a small difference in how the protection is wired can change the entire outcome. These techniques are the result of my own research, pieced together from several public sources (listed in the [References](#references-and-further-reading) at the end). Everything here is for education, security research, and explicitly authorized testing only. Do not apply any of it to apps you do not own or do not have written permission to test. All host names, ports, package names, and sensitive values have been redacted or replaced with placeholders.
+
+Modern Android banking apps almost never ship without **RASP** — Runtime Application Self-Protection. RASP is not a single check. It is a bundle of defenses that run while the app is alive: root detection, bootloader and verified-boot checks, debugger and `ptrace` detection, Frida and injection scanners, suspicious-port and suspicious-thread checks, and file/environment integrity validation. The goal is simple: make sure the app only runs in an environment it considers clean, and if it does not, refuse to run or exit immediately.
+
+What makes RASP genuinely hard to deal with is that it does not live in the Java layer alone. A serious implementation has **native components** inside or alongside `libc`, logic that runs in a **forked child process**, and parts that talk to a server. Because of that, you cannot defeat it by hooking a single Java method. You have to work in stages: native first, then Java, then traffic.
+
+This post walks through one authorized engagement against a **Cordova-based** banking app. Cordova is an interesting target because of its architecture: the UI is a `WebView`, a large part of the business logic lives in JavaScript, and the native-to-JS bridge is driven by `evaluateJavascript` calls following the `cordova.callbackFromNative(...)` pattern. That means there are *two worlds* to instrument at once — the native/Java Android world, and the JavaScript world running inside the WebView.
+
+---
+
+## A Short Primer: How an Android App Actually Runs
+
+Before any technique makes sense, you need the runtime model.
+
+An Android app is **not** born from nothing. The `zygote` process has been running since boot with the ART runtime and the core framework classes preloaded. Every new app is a **`fork` of zygote**. So `fork` is a fundamental, ever-present mechanism on Android. After the fork, the child process runs **ART (Android Runtime)**, which executes the app's Java/Kotlin bytecode. Above ART sits the framework; below ART sit `libc` and the native libraries. The target's SDK level decides which APIs exist (Android 10 is SDK 29, Android 11 is SDK 30, and so on).
+
+The key consequence for us: RASP can attach at **two layers**.
+
+- **Java layer:** classes checked via reflection, a custom `TrustManager`, a `NetworkSecurityConfig`, thread-name scanners, and so on.
+- **Native layer:** a `.so` library invoked over JNI, or hooks placed directly in `libc`.
+
+Because the app is a fork of zygote and we hold **root at the kernel level**, we can inject a Frida agent into the process *at spawn time* — before the app has finished initializing its RASP. That single fact is why a native-first approach is the rational starting point.
+
+---
+
+## Device Setup, and Why These Specific Choices
+
+| Component | Choice |
+| --- | --- |
+| Device | Redmi Note 7 (`lavender`), Snapdragon 660, **ARM64** |
+| Bootloader | Unlocked, OrangeFox recovery |
+| Root | **KernelSU** (kernel-level) |
+| OS | Custom ROM |
+| Instrumentation | **Frida 15.x** |
+| Frida server | Started on a **randomized, non-default port** (not `27042`) |
+
+**Why KernelSU instead of a Magisk mount-based root?** Banking RASP routinely inspects the **mount namespace**, looking for traces of `magiskd`, Zygisk, or odd paths in `/proc/self/mounts`. KernelSU grants root at the kernel level without creating the tell-tale mounts that Magisk modules do, so the filesystem footprint is far smaller. On top of that, a custom ROM lets us spoof boot properties such as `ro.boot.verifiedbootstate=green` and `ro.boot.flash.locked=1` (via `resetprop` or an overlay). That matters because RASP frequently reads those properties early in startup.
+
+**Why Frida 15.x and not the newest release?** Version 15.x was chosen for its stability on this ROM/Android combination and its compatibility with older scripts — `Java.use`, `Interceptor.attach`, `Module.findExportByName` — with no breaking changes. Newer Frida builds sometimes alter thread naming or gadget behavior, and against an aggressive RASP those changes can trigger a fresh detection or a crash. 15.x is the sweet spot between features and stability.
+
+**Why a randomized `frida-server` port.** By default, the `frida-server` binary running on the device listens on TCP `27042`, and a surprising number of RASP engines do nothing more sophisticated than probe that one port to decide whether Frida is present. I started the server on a **random, non-standard port** instead:
+
+```bash
+# on the device (as root), instead of the default 27042:
+./frida-server -l 127.0.0.1:47591 &
+# then connect the client to that port explicitly
+frida -H 127.0.0.1:47591 -f com.target.package -l console_full_capture_with_proxy.js
+```
+
+This removes the cheapest tell: the RASP's early, port-based scan finds nothing on `27042`, so it never flags Frida during the initial startup sweep. It is **not** a complete anti-detection measure on its own — Frida still leaves other traces, such as its agent mapped in `/proc/self/maps` and recognizable thread names — but it neutralizes the laziest and most common check, which pairs neatly with the fork bypass (Phase 1) that stops the heavier child-process scans from ever running. Together, the two mean RASP sees a clean environment at the exact moment it looks hardest.
+
+---
+
+## Phase 1: Why the Native `fork` Is the Starting Point
+
+Many RASP engines rely on a **watchdog pattern**. The parent process calls `fork`; the child then performs the heavy checks — `ptrace(PTRACE_TRACEME)`, scanning `/proc/self/maps` for `frida-agent`, `linjector`, or `gum-js-loop`, probing port `27042`, looking for a `pool-frida` thread, checking for a debugger. If the child finds an anomaly, it signals the parent (via a signal or an exit code), and the parent kills the app or shows an error.
+
+Since the expensive checks live **in the child**, the most efficient strategy is to make the fork *appear* to succeed while the child never actually runs those checks. We do that by hooking `fork` in `libc`:
+
+```js
+// ===== PHASE 1: NATIVE FORK BYPASS =====
+var fork_addr = Module.findExportByName(null, "fork");
+if (fork_addr) {
+    Interceptor.attach(fork_addr, {
+        onEnter: function (args) {
+            console.log(`[+] BLOCKING fork() at ${Date.now()}`);
+            this.context.x0 = ptr(12345);   // ARM64: x0 is the return register
+            this.returnEarly = true;
+        },
+        onLeave: function (retval) {
+            if (this.returnEarly) retval.replace(ptr(12345));
+        }
+    });
+}
+```
+
+A few technical points worth internalizing:
+
+- **ARM32 vs ARM64 registers.** On ARM32, the first argument *and* the return value live in `r0`. On ARM64, the correct register is `x0`. The Redmi Note 7 is ARM64, so the register to manipulate is `this.context.x0`. (Some Frida builds still expose an `r0` alias, which is why older scripts appear to work, but `x0` is the correct name to use and to teach on ARM64.)
+- **Why the fake PID `12345`.** `fork` returns `0` inside the child, the child's PID (a positive number) inside the parent, and `-1` on error. By forcing a **non-zero** return value, the caller believes the fork succeeded and that *it is the parent* holding a child PID of `12345`. The real child branch — the one carrying the RASP checks — is therefore never executed, and the parent never receives an anomaly report.
+
+**One hard requirement:** the native hook must be installed *before* the app reaches `fork`. That is why the script is launched with spawn-and-resume:
+
+```bash
+frida -U -f com.target.package -l console_full_capture_with_proxy.js
+# then, at the Frida prompt:
+%resume
+```
+
+If you attach *after* the app is already running, the fork has already happened and the bypass fails. Spawn, install hooks, then resume.
+
+---
+
+## Phase 2: A Three-Second Delay Before `Java.perform`
+
+Once the fork is neutralized, the script deliberately waits **3000 ms** before entering `Java.perform`:
+
+```js
+// ===== PHASE 2: DELAYED JAVA INJECTION =====
+setTimeout(function () {
+    Java.perform(function () {
+        // ... all Java hooks go here ...
+    });
+}, 3000);
+```
+
+Why wait? **Cold-start race conditions.** RASP often runs its earliest checks *before* ART and the Java VM are fully stable and *before* Frida has finished attaching to the Java VM. If `Java.perform` fires too early, the Java hooks land while RASP is still inspecting threads and agents — which can itself trip a timing- or thread-based detection. By delaying three seconds, the app has already moved into Cordova/WebView initialization, the earliest RASP sweep has passed, and only then do we install the Java hooks. It is a simple trick, but it is frequently the difference between a stable script and one that crashes the app on launch.
+
+---
+
+## Phase 3: The Proxy Helper and SSL Unpinning
+
+The objective now is to route traffic to Burp Suite (here, `192.168.x.x:8083`). The script builds a `java.net.Proxy` from an `InetSocketAddress` and attaches it to the OkHttp builder. Because Burp performs MITM with its own CA, any app that pins certificates or enforces strict hostname verification will reject the connection. So the script registers a permissive `TrustManager` and a hostname verifier that always returns `true`:
+
+```js
+var TrustAllCerts = Java.registerClass({
+    name: 'com.burp.TrustAllCerts',
+    implements: [Java.use("javax.net.ssl.X509TrustManager").class],
+    methods: {
+        checkClientTrusted: function (chain, authType) {},
+        checkServerTrusted: function (chain, authType) {},
+        getAcceptedIssuers: function () {
+            return Java.array('java.security.cert.X509Certificate', []);
+        }
+    }
+}).$new();
+
+var sslContext = Java.use("javax.net.ssl.SSLContext").getInstance("TLS");
+sslContext.init(null, Java.array('javax.net.ssl.TrustManager', [TrustAllCerts]), null);
+
+builder.sslSocketFactory(sslContext.getSocketFactory(), TrustAllCerts);
+builder.hostnameVerifier(Java.use("javax.net.ssl.HostnameVerifier").$new({
+    verify: function (hostname, session) { return true; }
+}));
+```
+
+With empty `checkClientTrusted`/`checkServerTrusted` bodies and an empty issuer array, every certificate is accepted, and pinning at the OkHttp layer is neutralized.
+
+> **Scope note:** This Java-side `TrustManager` bypass only helps if the pinning lives in the **Java/OkHttp** layer. If pinning is done in **native BoringSSL** via `SSL_CTX_set_custom_verify`, or declared in `network_security_config` with a `pin-set`, this hook is not enough and a separate native hook is required.
+
+---
+
+## Phase 4: Hooking OkHttp for Logging and Proxying
+
+This is the core. The script wraps `OkHttpClient.Builder.build`. Inside `build`, if proxying is enabled, it adds the proxy, installs the SSL bypass, calls the real `this.build()` to obtain the genuine client, and then returns a **dynamic subclass** that overrides `newCall`:
+
+```js
+OkHttpClientBuilder.build.implementation = function () {
+    if (USE_PROXY) {
+        builder.proxy(proxy);        // route via Burp
+        // ... SSL bypass from Phase 3 ...
+    }
+    var client = this.build();       // the real client
+
+    var proxiedClient = Java.registerClass({
+        name: 'com.burp.ProxiedOkHttpClient',
+        extends: OkHttpClient,
+        methods: {
+            newCall: function (request) {
+                return handleOkHttpRequest(request, this);
+            }
+        }
+    }).$new(client);
+
+    return proxiedClient;            // handed back to the app
+};
+```
+
+So every time the app calls `newCall` on a client it believes is ordinary, our `newCall` runs instead and routes through `handleOkHttpRequest`.
+
+Inside that handler the request is disassembled: URL from `request.url().toString()`, method from `request.method()`, query parameters via `querySize` / `queryParameterName` / `queryParameterValue`, and headers via `request.headers()`. Any header whose name contains `auth`, `token`, `cookie`, `password`, `secret`, or `key` is **redacted** to `[REDACTED]` before printing — a good-hygiene habit so the console log never leaks credentials.
+
+The request body is read with an **`okio.Buffer` trick**:
+
+```js
+var buffer = Java.use("okio.Buffer").$new();
+requestBody.writeTo(buffer);
+var bodyString = buffer.readUtf8();
+```
+
+Why write into a *separate* buffer? Because `writeTo` on a fresh buffer does **not** consume the original body stream, so the request can still be sent normally afterward. Once the body string is in hand, the script formats it by `Content-Type`: pretty-printed for `application/json`, and split/decoded (with sensitive fields redacted) for `application/x-www-form-urlencoded`.
+
+Responses need the same care. The async callback is wrapped in a dynamic `okhttp3.Callback`, and the body is read with **`peekBody`**:
+
+```js
+var bodyCopy = response.peekBody(1024 * 1024 * 10); // 10 MB cap
+var bodyString = bodyCopy.string();
+// ... log full body ...
+var newBody = Java.use("okhttp3.ResponseBody").create(
+    response.body().contentType(),
+    Java.use("java.lang.String").$new(bodyString || "")
+);
+var newResponse = response.newBuilder().body(newBody).build();
+callback.onResponse(call, newResponse);
+```
+
+Why `peekBody` instead of `response.body().string()`? Because `response.body().string()` **closes and consumes** the original body, which would leave the app's real callback with nothing to read. `peekBody` makes a bounded copy without draining the original stream. We then rebuild a fresh `ResponseBody` and hand the app a complete, intact response — logging without breaking functionality.
+
+> **Verification:** On this engagement, once the OkHttp and `HttpURLConnection` hooks were active, traffic appeared immediately in Burp Suite at the configured host and port. In other words, the proxy path at the OkHttp layer worked — this is the point where traffic is genuinely routed to Burp and read automatically.
+
+---
+
+## Phase 5: Hooking `HttpURLConnection`
+
+Not every connection goes through OkHttp. Some libraries and SDKs use plain `java.net.URL` and `HttpURLConnection`. The script hooks the no-argument `URL.openConnection`; if proxying is on, it calls the `Proxy`-aware overload (`this.openConnection(proxy)`), falling back to the plain one on failure.
+
+After the connection is obtained, its components are logged (`protocol`, `host`, `port`, `path`, `query`, `ref`), and if it is an `HttpURLConnection`, `getInputStream` is overridden with a **stream-cloning** technique:
+
+```js
+conn.getInputStream = function () {
+    var inputStream = originalGetInputStream.call(this);
+    var scanner = Java.use("java.util.Scanner").$new(inputStream).useDelimiter("\\A");
+    var response = scanner.hasNext() ? scanner.next() : "";
+    scanner.close();
+
+    console.log(`[response ${this.getResponseCode()}] ${response.length} chars`);
+    console.log(response); // full, not truncated
+
+    // original stream is drained, so hand back a fresh one
+    var ByteArrayInputStream = Java.use("java.io.ByteArrayInputStream");
+    return ByteArrayInputStream.$new(
+        Java.use("java.lang.String").$new(response).getBytes()
+    );
+};
+```
+
+The `\A` delimiter tells `Scanner` to read everything up to EOF in one shot, so the full response is captured — never truncated. Because reading drains the original stream, the method returns a brand-new `ByteArrayInputStream` built from the captured bytes, so the app can read it again. Logging without destroying functionality, exactly as in Phase 4.
+
+---
+
+## Phase 6: Hooking the WebView and the Cordova Bridge
+
+Because this is a Cordova app, some sensitive data never travels over HTTP at all — it crosses the **native-to-JavaScript bridge**. This is where WebView hooks earn their place. The script hooks `WebView.loadUrl(String)` to log URLs (including `javascript:` payloads) and `WebView.evaluateJavascript(String, ValueCallback)` to print the entire injected script, untruncated.
+
+The interesting part is parsing the `cordova.callbackFromNative` pattern:
+
+```js
+if (script.includes("cordova.callbackFromNative")) {
+    var idMatch      = script.match(/callbackFromNative\('([^']+)'/);        // callback ID
+    var successMatch = script.match(/callbackFromNative\('[^']+',([^,]+)/);  // success flag
+    var jsonMatch    = script.match(/\["([^"]+)"/);                          // payload string
+
+    if (jsonMatch && jsonMatch[1]) {
+        var jsonStr = jsonMatch[1];
+        if (jsonStr.includes("U2FsdGVkX")) {
+            console.log("[!] AES-encrypted payload (CryptoJS OpenSSL format)");
+            console.log(jsonStr);
+        } else {
+            try { console.log(JSON.stringify(JSON.parse(jsonStr), null, 2)); }
+            catch (e) { console.log(jsonStr); }
+        }
+    }
+}
+```
+
+The crucial tell is the prefix **`U2FsdGVkX`**. That is the Base64 encoding of the ASCII string `Salted__`, which is the header CryptoJS prepends when it serializes an AES ciphertext in OpenSSL format. In other words, when a bridge payload starts with `U2FsdGVkX1...`, the JavaScript layer has encrypted the data with **AES before it ever crosses the bridge**.
+
+At this point the WebView hook only captures **ciphertext**. To actually decrypt it you need to go one layer deeper — hook the `CryptoJS.AES.decrypt` function inside the WebView's JS context, hook the native JNI crypto, or analyze the key-derivation logic in the JS bundle. That is a separate piece of work, and it is honest to label it as such.
+
+### The System-Property Proxy Attempt
+
+The script also sets `http.proxyHost`, `http.proxyPort`, `https.proxyHost`, `https.proxyPort`, plus the bare `proxyHost`/`proxyPort`:
+
+```js
+var System = Java.use("java.lang.System");
+System.setProperty("http.proxyHost",  BURP_PROXY_HOST);
+System.setProperty("http.proxyPort",  BURP_PROXY_PORT.toString());
+System.setProperty("https.proxyHost", BURP_PROXY_HOST);
+System.setProperty("https.proxyPort", BURP_PROXY_PORT.toString());
+```
+
+This helps *some* parts of the Java networking stack, but it must be stated plainly: it does **not** guarantee that the WebView itself is proxied. Android's WebView uses its own Chromium network stack, which does not consistently read `java.lang.System` properties.
+
+---
+
+## The Honest Limits: Why This Is Not Yet "Everything Through the Proxy"
+
+A technique is only as credible as the engineer's awareness of its boundaries. Here is where this approach stops:
+
+1. **WebView does not follow `System.setProperty`.** Proxying a WebView properly requires a device-wide Wi-Fi proxy, `ProxyController.setProxyOverride` (which needs system/root access), or a transparent proxy at the kernel level using `iptables` + `redsocks` — very feasible here since the device is already rooted with KernelSU.
+2. **Native libraries bypass the Java stack.** If the app ships a `.so` that speaks HTTP on its own — `libcurl`, BoringSSL directly, a Flutter engine, React Native native fetch — then the OkHttp and `HttpURLConnection` hooks simply never fire.
+3. **Native-layer certificate pinning.** As noted in Phase 3, a Java `TrustManager` bypass does nothing against pinning in BoringSSL or a `network_security_config` pin-set.
+4. **Application-layer encryption.** A payload prefixed with `U2FsdGVkX` is CryptoJS AES, so Burp only ever sees ciphertext; you need a JS-context CryptoJS hook to read it.
+5. **Cordova callbacks are not HTTP.** Sensitive data can ride the JS bridge, which means it is only observable in `evaluateJavascript` — not in Burp at all.
+
+---
+
+## The Flow, Condensed
+
+1. **Recon** — identify the Cordova app (WebView + `cordova.callbackFromNative`) and confirm active RASP (fork watchdog).
+2. **Setup** — Redmi Note 7, KernelSU, custom ROM, Frida 15.x.
+3. **Spawn + native bypass** — hook `fork`, return fake PID `12345`, the child's RASP checks never run.
+4. **Three-second delay** — let the cold-start RASP sweep pass, then call `Java.perform`.
+5. **Proxy injection** — OkHttp builder, `HttpURLConnection`, system properties, all aimed at Burp.
+6. **SSL unpinning** — `TrustAllCerts` + a hostname verifier that returns `true`.
+7. **Full traffic logging** — request/response bodies via `okio.Buffer` and `peekBody`, stream cloning in `HttpURLConnection`.
+8. **WebView + Cordova hook** — `evaluateJavascript`, extract callback ID and payload, detect CryptoJS AES.
+9. **Limitations and next steps** — WebView proxy via `iptables`, JS crypto hook, native SSL hook.
+
+## Conclusion
+
+A RASP bypass is not a single magic trick — it is a **chain of justified decisions**. The native `fork` hook is chosen because RASP puts its heavy checks in the child process, and `fork` is the earliest point we can control given kernel-level root and spawn-time injection. The three-second delay is chosen because the initial RASP sweep needs time to pass before Java hooks go in. Proxy and SSL bypass are chosen because Burp needs a clean MITM. OkHttp and `HttpURLConnection` hooks are chosen because those are the two transports the app actually uses. The WebView hook is chosen because Cordova hides data in the JS bridge, not in HTTP. And the limits are stated honestly: WebView proxying, native transports, native pinning, and AES payloads are the homework that remains.
+
+The point is the *order* and the *reasoning*. Each phase has a cause, and each cause can be defended technically. That — far more than any one hook — is what separates a reliable methodology from a lucky script.
+
+## References and Further Reading
+
+This write-up is my own experience, but the understanding behind it was built on top of several excellent public resources. If you want to go deeper on Cordova internals, Frida, and the detection/bypass arms race, start here:
+
+- **Apache Cordova — [Architectural overview of the Cordova platform](https://cordova.apache.org/docs/en/latest/guide/overview/)** — the official explanation of the WebView wrapper, the web app that runs inside it, and the plugin model that lets JavaScript invoke native code.
+- **Apache Cordova — [Create a Plugin (`cordova.exec`)](https://cordova.apache.org/docs/en/latest/guide/hybrid/plugins/index.html)** — documents `exec(success, fail, service, action, args)`, the primitive that triggers a request from the front-end WebView to the native side. The `cordova.callbackFromNative(...)` pattern we hooked is the return path of this same bridge.
+- **HackTricks — [Cordova Apps](https://hacktricks.wiki/mobile-pentesting/cordova-apps.html)** — practical notes on cloning a Cordova app and recovering its web assets, since the HTML/JS front-end is recoverable even after packaging into an APK.
+- **HackTricks — [Android Anti-Instrumentation & SSL Pinning Bypass](https://hacktricks.wiki/en/mobile-pentesting/android-app-pentesting/android-anti-instrumentation-and-ssl-pinning-bypass.html)** — directly on point: defeating Frida/anti-instrumentation and SSL pinning on Android.
+- **Payatu — [Effortless Pentesting of Apache Cordova Applications](https://payatu.com/blog/effortless-pentesting-of-apache-cordova-applications/)** — Cordova-specific test cases: plugins, hooks, whitelisted domains, and CSP.
+- **OWASP MASTG — [MASTG-DEMO-0108: Bypassing Frida Detection in `/proc/self/maps`](https://mas.owasp.org/MASTG/demos/android/MASVS-RESILIENCE/MASTG-DEMO-0108/MASTG-DEMO-0108/)** and **[MASTG-DEMO-0107: Detecting Frida Hooks](https://mas.owasp.org/MASTG/demos/android/MASVS-RESILIENCE/MASTG-DEMO-0107/MASTG-DEMO-0107/)** — the detection side and its bypass, straight from the OWASP Mobile Application Security project.
+- **Frida — [Android instrumentation docs](https://frida.re/docs/android/)** — running `frida-server`, spawn-and-resume, and the `-l` listen flag used above to move off the default port.
+
+> *Note:* I compiled these from memory of my own reading; I may be missing a source or two I leaned on at the time. Treat the list as a strong starting point, not an exhaustive bibliography.

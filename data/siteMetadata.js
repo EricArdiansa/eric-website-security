@@ -5,8 +5,8 @@ const siteMetadata = {
   headerTitle: 'Computer Science, Hacking & Programming',
   description: 'Just shares my interest in Computer Security, Hacking & Programming',
   language: 'en-us',
-  theme: 'dark', // system, dark or light
-  siteUrl: 'https://0xduck.site/blog',
+  theme: 'light', // system, dark or light
+  siteUrl: 'https://www.34713be4.cfd', // domain only, without a path
   siteRepo: 'https://github.com/EricArdiansa/eric-website-security',
   siteLogo: '/static/images/logo.png',
   socialBanner: '/static/images/twitter-card.png',

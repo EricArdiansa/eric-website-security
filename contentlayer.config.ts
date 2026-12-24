@@ -39,15 +39,19 @@ const icon = fromHtmlIsomorphic(
   { fragment: true }
 )
 
+// URLs use the file name only; folders inside data/blog are just for organizing files
+const getSlug = (doc) => path.basename(doc._raw.flattenedPath)
+const getPath = (doc) => `${doc._raw.flattenedPath.split('/')[0]}/${getSlug(doc)}`
+
 const computedFields: ComputedFields = {
   readingTime: { type: 'json', resolve: (doc) => readingTime(doc.body.raw) },
   slug: {
     type: 'string',
-    resolve: (doc) => doc._raw.flattenedPath.replace(/^.+?(\/)/, ''),
+    resolve: getSlug,
   },
   path: {
     type: 'string',
-    resolve: (doc) => doc._raw.flattenedPath,
+    resolve: getPath,
   },
   filePath: {
     type: 'string',
@@ -74,6 +78,17 @@ function createTagCount(allBlogs) {
     }
   })
   writeFileSync('./app/tag-data.json', JSON.stringify(tagCount))
+}
+
+// Two files with the same name in different folders would share one URL
+function checkDuplicateSlugs(allBlogs) {
+  const files: Record<string, string> = {}
+  allBlogs.forEach(({ slug, filePath }) => {
+    if (files[slug]) {
+      throw new Error(`Same file name used twice: ${files[slug]} and ${filePath}`)
+    }
+    files[slug] = filePath
+  })
 }
 
 function createSearchIndex(allBlogs) {
@@ -118,7 +133,7 @@ export const Blog = defineDocumentType(() => ({
         dateModified: doc.lastmod || doc.date,
         description: doc.summary,
         image: doc.images ? doc.images[0] : siteMetadata.socialBanner,
-        url: `${siteMetadata.siteUrl}/${doc._raw.flattenedPath}`,
+        url: `${siteMetadata.siteUrl}/${getPath(doc)}`,
       }),
     },
   },
@@ -174,6 +189,7 @@ export default makeSource({
   },
   onSuccess: async (importData) => {
     const { allBlogs } = await importData()
+    checkDuplicateSlugs(allBlogs)
     createTagCount(allBlogs)
     createSearchIndex(allBlogs)
   },

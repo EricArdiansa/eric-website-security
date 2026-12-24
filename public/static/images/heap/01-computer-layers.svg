@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 440" font-family="ui-sans-serif, system-ui, sans-serif">
+  <rect width="820" height="440" rx="14" fill="#0f172a"/>
+  <text x="28" y="40" fill="#e2e8f0" font-size="20" font-weight="700">How a computer runs your program</text>
+  <text x="28" y="64" fill="#94a3b8" font-size="13">Fast + small at the top, slow + huge at the bottom. Code lives on disk; it only "runs" once copied into RAM.</text>
+
+  <!-- Memory hierarchy pyramid -->
+  <g>
+    <rect x="150" y="90" width="200" height="40" rx="6" fill="#0ea5e9"/>
+    <text x="250" y="115" fill="#04263b" font-size="14" font-weight="700" text-anchor="middle">CPU Registers</text>
+    <rect x="120" y="138" width="260" height="40" rx="6" fill="#38bdf8"/>
+    <text x="250" y="163" fill="#04263b" font-size="14" font-weight="700" text-anchor="middle">L1 / L2 / L3 Cache</text>
+    <rect x="80" y="186" width="340" height="44" rx="6" fill="#334155"/>
+    <text x="250" y="213" fill="#e2e8f0" font-size="15" font-weight="700" text-anchor="middle">RAM  (your process lives here)</text>
+    <rect x="40" y="238" width="420" height="44" rx="6" fill="#1e293b" stroke="#475569"/>
+    <text x="250" y="265" fill="#cbd5e1" font-size="14" font-weight="700" text-anchor="middle">SSD / Disk  (the ELF file sits here)</text>
+  </g>
+  <text x="40" y="312" fill="#64748b" font-size="12">faster, smaller, more expensive  ↑</text>
+  <text x="40" y="330" fill="#64748b" font-size="12">slower, bigger, cheaper  ↓</text>
+
+  <!-- program -> process -->
+  <g>
+    <rect x="520" y="110" width="120" height="70" rx="8" fill="#1e293b" stroke="#475569"/>
+    <text x="580" y="140" fill="#cbd5e1" font-size="13" text-anchor="middle" font-weight="700">program</text>
+    <text x="580" y="160" fill="#64748b" font-size="11" text-anchor="middle">a.out / ELF</text>
+    <text x="580" y="174" fill="#64748b" font-size="11" text-anchor="middle">on disk</text>
+
+    <text x="660" y="150" fill="#34d399" font-size="22">→</text>
+
+    <rect x="680" y="100" width="120" height="90" rx="8" fill="#064e3b" stroke="#34d399"/>
+    <text x="740" y="128" fill="#d1fae5" font-size="13" text-anchor="middle" font-weight="700">process</text>
+    <text x="740" y="148" fill="#6ee7b7" font-size="11" text-anchor="middle">loaded into RAM</text>
+    <text x="740" y="164" fill="#6ee7b7" font-size="11" text-anchor="middle">+ registers set</text>
+    <text x="740" y="180" fill="#6ee7b7" font-size="11" text-anchor="middle">CPU starts exec</text>
+  </g>
+
+  <!-- CPU fetch-decode-execute -->
+  <g>
+    <rect x="520" y="230" width="280" height="150" rx="10" fill="#111827" stroke="#334155"/>
+    <text x="540" y="256" fill="#fbbf24" font-size="14" font-weight="700">The CPU is a very fast idiot</text>
+    <text x="540" y="282" fill="#cbd5e1" font-size="12">1. FETCH instruction at address in RIP/PC</text>
+    <text x="540" y="304" fill="#cbd5e1" font-size="12">2. DECODE what it means</text>
+    <text x="540" y="326" fill="#cbd5e1" font-size="12">3. EXECUTE it on bytes in registers</text>
+    <text x="540" y="348" fill="#cbd5e1" font-size="12">4. advance RIP, repeat — forever</text>
+    <text x="540" y="370" fill="#f87171" font-size="12" font-weight="700">It never asks "is this a good idea?"</text>
+  </g>
+
+  <!-- arrows from disk to ram -->
+  <path d="M250 238 L250 230" stroke="#475569" stroke-width="2"/>
+  <text x="258" y="300" fill="#64748b" font-size="11">loader copies pages disk → RAM</text>
+</svg>

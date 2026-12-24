@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 470" font-family="ui-sans-serif, system-ui, sans-serif">
+  <rect width="820" height="470" rx="14" fill="#0f172a"/>
+  <text x="28" y="38" fill="#e2e8f0" font-size="20" font-weight="700">Privilege rings &amp; the defenses at each layer</text>
+  <text x="28" y="60" fill="#94a3b8" font-size="13">This article lives in Ring 3 (userland). Each ring has its own address randomization and its own mitigations.</text>
+
+  <!-- rings -->
+  <g>
+    <circle cx="220" cy="280" r="150" fill="#1e293b" stroke="#334155"/>
+    <circle cx="220" cy="280" r="105" fill="#243244" stroke="#475569"/>
+    <circle cx="220" cy="280" r="58" fill="#3f2d12" stroke="#f59e0b"/>
+    <text x="220" y="150" fill="#94a3b8" font-size="12" text-anchor="middle">Ring 3 — User</text>
+    <text x="220" y="205" fill="#cbd5e1" font-size="12" text-anchor="middle">Ring 0 — Kernel</text>
+    <text x="220" y="276" fill="#fcd34d" font-size="12" text-anchor="middle" font-weight="700">Hardware</text>
+    <text x="220" y="292" fill="#fcd34d" font-size="11" text-anchor="middle">CPU / MMU</text>
+    <text x="340" y="360" fill="#34d399" font-size="12" font-weight="700">◀ we are here</text>
+    <path d="M300 352 L250 335" stroke="#34d399" stroke-width="2"/>
+  </g>
+
+  <!-- panels -->
+  <g>
+    <rect x="430" y="90" width="360" height="110" rx="10" fill="#111827" stroke="#334155"/>
+    <text x="448" y="114" fill="#38bdf8" font-size="14" font-weight="700">Ring 3 — Userland (our playground)</text>
+    <text x="448" y="136" fill="#cbd5e1" font-size="12">• ASLR — randomizes stack/heap/libs per run</text>
+    <text x="448" y="156" fill="#cbd5e1" font-size="12">• NX / DEP — data pages can't execute</text>
+    <text x="448" y="176" fill="#cbd5e1" font-size="12">• Stack canary, PIE, RELRO · Win: CFG, ACG</text>
+    <text x="448" y="193" fill="#64748b" font-size="11">Linux ASLR vs Windows ASLR differ in entropy &amp; what moves</text>
+
+    <rect x="430" y="214" width="360" height="104" rx="10" fill="#111827" stroke="#334155"/>
+    <text x="448" y="238" fill="#fbbf24" font-size="14" font-weight="700">Ring 0 — Kernel</text>
+    <text x="448" y="260" fill="#cbd5e1" font-size="12">• KASLR — randomizes the kernel base</text>
+    <text x="448" y="280" fill="#cbd5e1" font-size="12">• SMEP / SMAP — kernel can't run/read user pages</text>
+    <text x="448" y="300" fill="#cbd5e1" font-size="12">• KPTI — splits kernel/user page tables</text>
+
+    <rect x="430" y="332" width="360" height="86" rx="10" fill="#111827" stroke="#334155"/>
+    <text x="448" y="356" fill="#f87171" font-size="14" font-weight="700">Hardware / CPU</text>
+    <text x="448" y="378" fill="#cbd5e1" font-size="12">• The NX bit, rings, and MMU are enforced here</text>
+    <text x="448" y="398" fill="#cbd5e1" font-size="12">• Intel CET — shadow stack &amp; indirect-branch check</text>
+  </g>
+
+  <text x="28" y="452" fill="#64748b" font-size="12">Same bug class, different walls: beating userland ASLR ≠ beating KASLR. Know which ring you stand in.</text>
+</svg>

@@ -2,6 +2,57 @@
 @tailwind components;
 @tailwind utilities;
 
+html {
+  scrollbar-gutter: stable;
+  /* Scale the whole site ~1.1x (like Chrome zoom 110%); everything is rem-based */
+  font-size: 110%;
+}
+
+@layer components {
+  /* Heavy condensed titles, matching the letterforms of the logo */
+  .display {
+    font-stretch: 80%;
+    font-weight: 700;
+    line-height: 1.25;
+    text-wrap: balance;
+  }
+
+  .prose :is(h1, h2, h3, h4) {
+    font-stretch: 80%;
+    font-weight: 700;
+    text-wrap: balance;
+  }
+
+  /* Long class names, URLs and paths must not widen the page on phones */
+  .prose,
+  .display {
+    overflow-wrap: anywhere;
+  }
+
+  /* Some posts repeat their title as a first "# heading"; the page already shows it */
+  .prose > h1:first-child {
+    display: none;
+  }
+
+  .prose > h1 {
+    font-size: 1.5em;
+  }
+
+  .text-link {
+    @apply font-medium text-primary-600 underline-offset-4 hover:underline dark:text-primary-400;
+  }
+}
+
+:focus-visible {
+  @apply outline-2 outline-offset-4 outline-primary-500;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+}
+
 .task-list-item::before {
   @apply hidden;
 }

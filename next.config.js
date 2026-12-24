@@ -73,6 +73,21 @@ module.exports = () => {
         },
       ],
     },
+    async redirects() {
+      return [
+        // The blog is the home page
+        { source: '/', destination: '/blog', permanent: false },
+        // Old post URLs that included the folder name
+        {
+          source: '/blog/:folder(basic|cybersecurity)/:slug',
+          destination: '/blog/:slug',
+          permanent: true,
+        },
+        // Old tag pages; /tags/<tag>/feed.xml is not affected
+        { source: '/tags', destination: '/blog', permanent: false },
+        { source: '/tags/:tag', destination: '/blog', permanent: false },
+      ]
+    },
     async headers() {
       return [
         {

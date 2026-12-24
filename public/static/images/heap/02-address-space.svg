@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 470" font-family="ui-sans-serif, system-ui, sans-serif">
+  <rect width="820" height="470" rx="14" fill="#0f172a"/>
+  <text x="28" y="38" fill="#e2e8f0" font-size="20" font-weight="700">A process's virtual address space</text>
+  <text x="28" y="60" fill="#94a3b8" font-size="13">Every process thinks it owns all of memory. The MMU maps these virtual addresses to real RAM pages.</text>
+
+  <!-- address column -->
+  <g font-size="12" fill="#64748b" font-family="ui-monospace, monospace">
+    <text x="40" y="100">0xffff...</text>
+    <text x="40" y="430">0x0000...</text>
+  </g>
+
+  <!-- segments -->
+  <g>
+    <rect x="150" y="88" width="520" height="40" rx="6" fill="#1e293b" stroke="#475569"/>
+    <text x="410" y="113" fill="#cbd5e1" font-size="13" text-anchor="middle" font-weight="700">Kernel space (ring 0) — off limits to your code</text>
+
+    <rect x="150" y="136" width="520" height="46" rx="6" fill="#7c2d12" stroke="#fb923c"/>
+    <text x="410" y="158" fill="#fed7aa" font-size="13" text-anchor="middle" font-weight="700">Stack  ↓ grows down</text>
+    <text x="410" y="175" fill="#fdba74" font-size="11" text-anchor="middle">local vars, saved return addresses (RIP)</text>
+
+    <rect x="150" y="190" width="520" height="30" rx="6" fill="#1e293b" stroke="#475569"/>
+    <text x="410" y="210" fill="#94a3b8" font-size="12" text-anchor="middle">mmap / shared libraries (libc, ...)</text>
+
+    <rect x="150" y="228" width="520" height="52" rx="6" fill="#134e4a" stroke="#2dd4bf"/>
+    <text x="410" y="250" fill="#99f6e4" font-size="13" text-anchor="middle" font-weight="700">Heap  ↑ grows up   ← WE ARE HERE</text>
+    <text x="410" y="268" fill="#5eead4" font-size="11" text-anchor="middle">malloc() / free() carve chunks out of this region</text>
+
+    <rect x="150" y="288" width="520" height="28" rx="6" fill="#1e293b" stroke="#475569"/>
+    <text x="410" y="307" fill="#94a3b8" font-size="12" text-anchor="middle">.bss  — zero-initialized globals</text>
+
+    <rect x="150" y="324" width="520" height="28" rx="6" fill="#1e293b" stroke="#475569"/>
+    <text x="410" y="343" fill="#94a3b8" font-size="12" text-anchor="middle">.data — initialized globals</text>
+
+    <rect x="150" y="360" width="520" height="42" rx="6" fill="#312e81" stroke="#818cf8"/>
+    <text x="410" y="381" fill="#c7d2fe" font-size="13" text-anchor="middle" font-weight="700">.text — your actual machine code (usually read + execute, NOT writable)</text>
+    <text x="410" y="397" fill="#a5b4fc" font-size="11" text-anchor="middle">this is why we can't just overwrite instructions — W^X / NX</text>
+  </g>
+
+  <text x="150" y="430" fill="#64748b" font-size="12">Heap and stack grow toward each other. Corrupt the data in between and you can steer the CPU.</text>
+</svg>

@@ -1,17 +1,23 @@
-import Link from 'next/link'
-import { slug } from 'github-slugger'
 interface Props {
   text: string
+  onClick?: () => void
 }
 
-const Tag = ({ text }: Props) => {
-  return (
-    <Link
-      href={`/tags/${slug(text)}`}
-      className="mr-3 text-sm font-medium uppercase text-primary-500 hover:text-primary-600 dark:hover:text-primary-400"
+// Clickable in the blog list (filters it), plain text elsewhere
+const Tag = ({ text, onClick }: Props) => {
+  const label = text.split(' ').join('-')
+
+  return onClick ? (
+    <button
+      onClick={onClick}
+      className="mr-3 text-sm font-medium uppercase text-primary-600 hover:text-primary-700 dark:text-primary-500 dark:hover:text-primary-400"
     >
-      {text.split(' ').join('-')}
-    </Link>
+      {label}
+    </button>
+  ) : (
+    <span className="mr-3 text-sm font-medium uppercase text-gray-500 dark:text-gray-400">
+      {label}
+    </span>
   )
 }
 

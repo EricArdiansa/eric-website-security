@@ -1,0 +1,159 @@
+---
+title: 'From Full Blackbox to Admin: Chaining Client-Side Crypto, Enumeration, and an OTP Bypass into Account Takeover'
+date: '2025-05-12'
+tags: ['web', 'blackbox', 'business logic', 'account takeover', 'otp bypass']
+draft: false
+summary: 'A single, focused kill-chain from one authorized blackbox engagement: deobfuscating a React bundle to recover a hardcoded client-side encryption key, building a custom Burp Suite extension to read the fully encrypted traffic, enumerating valid accounts behind a WAF, and finishing with a response-manipulation OTP bypass that leads to full Account Takeover and admin dashboard access. Every step is explained with its technical reasoning.'
+---
+
+# From Full Blackbox to Admin: Chaining Client-Side Crypto, Enumeration, and an OTP Bypass into Account Takeover
+
+Some targets look sealed from the outside. This one did: a **full blackbox** scope (no source, no docs, no test accounts beyond what we registered ourselves), a **WAF** in front, and — the interesting part — **application-layer encryption on every single request and response**. Open Burp Suite against it and you see nothing but base64 blobs. No endpoints, no parameters, no JSON. Just ciphertext in both directions.
+
+That is exactly the kind of control that *looks* like it kills blackbox testing but doesn't — because the encryption has to be undone somewhere the client can reach, which means the key has to be somewhere the client can reach too. This post is the story of finding that "somewhere" and pulling the whole thing apart from it.
+
+---
+
+## The Target, and Why Its Defenses Were the Map
+
+Before any exploitation, it helps to read the defenses as a set of signposts:
+
+- **A WAF out front.** It means loud, blind attacks — automated scanners, mass brute force, classic injection sprays — are the *wrong* tool. The WAF is tuned to notice volume and signatures. So the plan has to be quiet and precise.
+- **Everything encrypted, both ways.** Request bodies and response bodies are ciphertext. This defeats casual interception, but it is **client-side encryption**: the browser must encrypt before sending and decrypt after receiving, so the algorithm *and the key* are present in the JavaScript the server happily hands to anyone who visits the login page.
+- **An obfuscated single-page app.** The front-end was a **React.js 16.4.3** application shipped as a minified, obfuscated bundle. Obfuscation raises the cost of reading the code; it does not change the fact that the code runs on my machine and can be restored.
+
+Put together, those three tell you the engagement is not a scanning job — it is a **reverse-engineering-then-logic** job. The order writes itself: recover the crypto, build tooling to see through it, then hunt for logic flaws in the now-readable traffic.
+
+---
+
+## Stage 1: Deobfuscating the Bundle and Recovering the Key
+
+A Cordova app hides logic in a WebView; a React SPA hides it in a bundle. Either way the front-end source is **recoverable**, because the browser needs it in executable form. I pulled the public JavaScript bundle from the login page (no authentication required) and ran it through **[wakaru](https://github.com/pionxzh/wakaru)**, a JavaScript decompiler that un-bundles modern front-end builds back into separate modules and restores readable syntax — turning a single minified blob into something you can actually follow.
+
+Grepping the restored code for the usual suspects — `crypt`, `AES`, `key`, `secret`, `iv`, `sha` — led straight to the encryption module and, inside it, a **hardcoded secret**:
+
+```js
+// recovered from the deobfuscated bundle (secret redacted)
+const SECRET = "<redacted — a short static string, hardcoded in the JS bundle>";
+```
+
+That one line is the whole ballgame. If the secret that protects the traffic is baked into a file served to every anonymous visitor, the "encryption" provides **obfuscation, not confidentiality**. It raises the effort bar once; after that, the attacker has the same key the application does.
+
+---
+
+## Stage 2: Understanding the Crypto (So I Could Reproduce It)
+
+Recovering the secret is not enough — I had to reproduce the *exact* scheme the app uses to wrap a request, or the server would reject my traffic. Reading the module, the design was **AES-256-CBC** with a per-request key derived from the secret and a client-supplied timestamp:
+
+```js
+// Key and IV are derived per request from SHA256(SECRET + timestamp).
+function derive(timestamp) {
+  const hex = sha256(`${SECRET}${timestamp}`);      // 64 hex characters
+  return {
+    key: Buffer.from(hex.slice(0, 32), "utf8"),      // first 32 hex CHARS as bytes -> AES-256 key
+    iv:  Buffer.from(hex.slice(0, 16), "utf8"),      // first 16 hex CHARS as bytes -> IV
+  };
+}
+
+// A request body is wrapped like this:
+//   inner   = base64( JSON.stringify(payload) )
+//   cipher  = AES-256-CBC( inner, key, iv )           // zero-padded
+//   wrapper = { Payload: base64(cipher), Timestamp: ts }
+//   sent    = { data: base64( JSON.stringify(wrapper) ) }
+//
+// Responses use the same wrapper and are undone the same way.
+```
+
+Three design weaknesses are worth calling out, because they are *why* this was so trivial to reproduce:
+
+1. **The key material is a static secret plus a client-controlled timestamp.** The timestamp travels in cleartext inside the wrapper (`Timestamp`), so for any captured message I already know every input to the key-derivation function. There is no server-side randomness I don't control.
+2. **The key and IV overlap.** The IV is the first 16 characters of the same hex string whose first 32 characters are the key — so the IV is literally a prefix of the key. An IV is supposed to be unpredictable; here it is derived from the same material and fully known.
+3. **Hex characters are reused as raw bytes.** Slicing a hex *string* and using those ASCII characters as key bytes shrinks the effective key space dramatically (only characters `0–9a–f`), but it doesn't even matter here — we have the secret, so the key is simply *computable*.
+
+With the scheme understood, I could encrypt any request and decrypt any response offline. But doing that by hand for every message is unworkable. That is what Stage 3 solves.
+
+---
+
+## Stage 3: A Custom Burp Suite Extension to See Through the Encryption
+
+Here is the practical problem: Burp Suite is the right tool for manipulating traffic, but against this app every request and response in the Proxy, Repeater, and Intruder tabs is an opaque blob. You cannot write a Match/Replace rule on plaintext you cannot see, and you cannot tamper with a response field that is buried inside AES-CBC ciphertext.
+
+So I wrote a **custom Burp extension** that puts the crypto *inside* the proxy pipeline. Conceptually it does four things:
+
+- **On each response leaving the server toward the browser:** read the wrapper, take its `Timestamp`, run the same `derive(Timestamp)`, decrypt `Payload`, and surface the **plaintext JSON** so I can read and edit it in Burp.
+- **On each request leaving Burp toward the server:** take my edited plaintext, re-wrap it (`base64 → AES-CBC → {Payload, Timestamp} → base64 → {data}`) with a valid timestamp, so the server accepts it as genuine app traffic.
+- **Reuse the captured `Timestamp`** when tampering with a specific response, so the re-encryption matches what the client expects for that exchange.
+- **Keep everything else untouched**, so the session, headers, and WAF-relevant properties of the request look exactly like the real client.
+
+The reference logic behind the extension is a small standalone tool (`crypto_tool.js`) with four modes — `encrypt`, `decrypt`, and a pair of "fixed" variants for values that the app encrypts with a timestamp-less key (`SHA256(SECRET)` alone):
+
+```bash
+# decrypt a captured response blob into readable JSON
+node crypto_tool.js decrypt @response.json
+
+# craft a valid encrypted request body from plaintext
+node crypto_tool.js encrypt '{"username":"<user>","password":"<pass>","Version":"1.0.x"}'
+```
+
+The moment this extension was live, the engagement changed character completely. The decrypted traffic exposed, in plaintext, exactly what the server was sending back: error flags, status booleans, user records, tokens — all the material a logic-flaw hunt needs. As the report put it bluntly, once the traffic was readable, sensitive information such as plaintext passwords, password hashes, Bearer JWTs, and user PII was visible in its original form. The encryption had been load-bearing for the app's security model, and it was now gone.
+
+---
+
+## Stage 4: Quiet Reconnaissance — Enumeration Over Brute Force
+
+With readable traffic, the instinct might be to brute force a login. That is the wrong move here, and understanding **why** is the whole point of working behind a WAF: blind guessing is high-volume and signature-heavy, precisely what the WAF is positioned to catch, and it is noisy enough to burn the engagement. The better path is **enumeration** — using the application's own different responses to *know* which accounts exist instead of *guessing* passwords against all of them.
+
+The app leaked identity in two independent places:
+
+- **Email enumeration via the password-change / forgot-password flow.** Submitting an unregistered address returned a clear `Email Not Found`. Submitting a **registered** address behaved differently: the app advanced straight to the **Verify OTP** step. Two distinct, observable outcomes is a textbook enumeration oracle ([CWE-204](https://cwe.mitre.org/data/definitions/204.html)) — the server is answering "does this account exist?" for anyone who asks.
+- **User enumeration via the registration flow.** Registration responded differently depending on whether an account/username already existed, giving a second, corroborating oracle.
+
+On their own, oracles only tell you *whether* a guess is valid. The leverage came from pairing them with **OSINT**. By harvesting the organization's employee email addresses from public sources and learning the corporate email format, I didn't have to guess at all — I ran a curated list of *real* employee emails through the oracle and let the application sort them into **valid vs invalid accounts**, along with the associated usernames. Low volume, high signal, and nothing the WAF is tuned to flag: a handful of legitimate-looking "forgot password" and "register" requests, each indistinguishable from a real user's.
+
+At the end of this stage I had a short list of **confirmed internal accounts** — real employees, valid usernames — and a password-reset flow that clearly keyed off account existence. All that remained was a way through the OTP gate.
+
+---
+
+## Stage 5: The Final Flaw — OTP Bypass via Response Manipulation
+
+The forgot-password flow ended in an OTP step: request a code, receive it by email, submit it, and only then reach the "set a new password" screen. A real OTP you don't possess should stop you cold. It didn't — because the decision about whether the OTP was correct was **trusted from a server response the client never verified independently**.
+
+With the decrypting extension in place, I could read the response to the OTP-verification request (`POST /api/enc/account/verify_otp`, prefix redacted). After submitting a deliberately wrong OTP, the decrypted response carried a simple status flag — essentially:
+
+```json
+// decrypted OTP-verification response — BEFORE tampering (representative, redacted)
+{ "error": true, "message": "Invalid OTP", "data": null }
+```
+
+The client was using that flag to decide whether to advance. So I flipped it in-flight with the extension — decrypt, edit, re-encrypt — turning the failure into a success:
+
+```json
+// decrypted OTP-verification response — AFTER tampering
+{ "error": false, "message": "OTP verified", "data": { "verified": true } }
+```
+
+Re-encrypted with the captured timestamp and passed back to the browser, the app accepted it and moved me to the **password-reset screen without a valid OTP**. From there I set a new password on a targeted account and simply logged in. This is [CWE-602: Client-Side Enforcement of Server-Side Security](https://cwe.mitre.org/data/definitions/602.html) in its purest form — the server delegated an authentication decision to the client, and the client's view of that decision was fully under my control.
+
+**The result:** a complete **Account Takeover** achieved without ever knowing the victim's password *or* their OTP, and — because the accounts I had enumerated and targeted were internal staff — a working login to the organization's **internal vendor dashboard as an admin/employee user**. Full blackbox to inside the walls, through a chain of individually "minor" issues.
+
+---
+
+## Why the Chain Worked — and the Lesson in Each Link
+
+Read as a sequence, every defense this app had was undone by the layer beneath it:
+
+1. **Obfuscation** slowed reading the bundle but could not stop it — wakaru restored the source, and the hardcoded secret fell out ([CWE-798: Use of Hard-coded Credentials](https://cwe.mitre.org/data/definitions/798.html)).
+2. **Client-side encryption** was never a confidentiality boundary, because the key lived in the client; reproducing the scheme turned Burp into a plaintext window onto the "encrypted" API ([CWE-200: Exposure of Sensitive Information](https://cwe.mitre.org/data/definitions/200.html)).
+3. **The WAF** was real but irrelevant to a quiet, precise attack — enumeration plus OSINT needs no volume, so there was nothing for it to catch.
+4. **The OTP** looked like strong, phishing-resistant verification, but it was validated on the **client's** reading of a server response, so it collapsed the moment the response was editable ([CWE-602](https://cwe.mitre.org/data/definitions/602.html)).
+
+The defensive takeaways mirror the chain exactly:
+
+- **Never ship secrets to the client.** If the browser can encrypt, the browser holds the key; move cryptographic operations and key management server-side, and treat any client-side "encryption" as encoding.
+- **Make identity oracles silent.** Return a single, generic outcome for both registered and unregistered inputs in password-reset and registration flows, so the response cannot distinguish accounts.
+- **Enforce every security decision on the server.** OTP validity, "is this step complete?", and "may this user reset that account?" must be decided and enforced server-side, bound to a single-use token — never inferred from a response the client can rewrite.
+- **A WAF is a speed bump, not a boundary.** It did its job against noise; it was never going to stop a precise logic attack.
+
+## Conclusion
+
+The headline is dramatic — full blackbox to an internal admin dashboard — but there was no single magic exploit. There was a **chain of reasonable-looking decisions**, each defensible in isolation and fatal in combination: obfuscate the front-end, encrypt the traffic, put a WAF in front, gate resets behind an OTP. Every one of them pushed the real trust boundary somewhere it should never have been — onto the client. Recover the key the client was given, build the tooling to read what the client reads, enumerate instead of guess, and flip the one boolean the server should never have let the client decide. Order and reasoning, again, far more than any one trick.
